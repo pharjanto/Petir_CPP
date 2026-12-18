@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "datagen.hpp"
 #include "order_stats.hpp"
 #include "hash_stats.hpp"
 #ifdef PETIR_NNUE
@@ -402,6 +403,7 @@ int main(int argc,char** argv) {
         for(int index=1;index+1<argc;++index)if(std::string(argv[index])=="--book-dir")booksPath=argv[index+1];
         petir::initialize(booksPath);
         if(argc>1 && std::string(argv[1])=="--selftest")return petir::selfTest();
+        if(petir_datagen::isDatagenCommand(argc,argv))return petir_datagen::run(argc,argv);
         if(argc>1 && std::string(argv[1])=="--perft") {
             int depth=argc>2?std::stoi(argv[2]):4,sideToMove=1;
             if(depth<0 || depth>12)throw std::invalid_argument("perft depth must be 0..12");
