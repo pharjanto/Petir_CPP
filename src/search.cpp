@@ -119,7 +119,7 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
     const std::int32_t opponent = opponentOf(sideToMove);
     // Portability guards: stop safely and keep the original 64-ply arrays in bounds.
     if (petir::searchShouldStop()) return 0;
-    if (ply >= 63) return petir_ueval::evaluate(position, sideToMove, alpha, beta);
+    if (ply >= 63) return petir_ueval::evaluate(position, sideToMove, alpha, beta, false, ply);
     // Continuation-history tables of the opponent's move into this node and of
     // our move before it.
     petir_header::piece_to_history* const continuationTables[2] = {continuationTable(ply - 1), continuationTable(ply - 2)};
@@ -178,7 +178,7 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
         if (!hasNodeEval) {
             hasNodeEval = true;
             nodeStaticEval = parentFrame.evaluated ? parentFrame.staticEval
-                : petir_ueval::evaluate(position, sideToMove, -petir_header::infinity, petir_header::infinity);
+                : petir_ueval::evaluate(position, sideToMove, -petir_header::infinity, petir_header::infinity, false, ply);
         }
         return nodeStaticEval;
     };
@@ -700,7 +700,7 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
                 // judges it uncorrected unless correctReductions is set. The
                 // child's quiescence search reuses the corrected value as its
                 // static evaluation.
-                const std::int32_t rawEvalAfterMove = petir_ueval::evaluate(position, sideToMove, -petir_header::infinity, petir_header::infinity, true);
+                const std::int32_t rawEvalAfterMove = petir_ueval::evaluate(position, sideToMove, -petir_header::infinity, petir_header::infinity, true, ply + 1);
                 frame.evaluated = true;
                 frame.staticEval = -rawEvalAfterMove;
                 childStaticEval = correctedEval(opponent, position, -rawEvalAfterMove);

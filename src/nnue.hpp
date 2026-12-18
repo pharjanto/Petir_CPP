@@ -22,9 +22,12 @@ extern bool enabled;
 bool loadNet(const unsigned char* data, std::size_t size, std::string& error);
 bool loadNetFile(const std::string& path, std::string& error);
 // Net output in centipawns for sideToMove (1 White, 2 Black), which must be
-// the side actually to move in the position. Reuses the accumulators of the
-// previous call and updates only the squares that changed since then.
-std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMove);
+// the side actually to move in the position. ply is the search ply of the
+// position (-1 outside the search): the accumulators are kept per ply and
+// updated from the nearest kept board (same ply, parent, grandparent or the
+// last one evaluated) by the squares that differ. The result does not depend
+// on ply, only the work does.
+std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMove, std::int32_t ply = -1);
 // The same output with the accumulators built from scratch (tests).
 std::int32_t evaluateFromScratch(const petir_header::tdata& position, std::int32_t sideToMove);
 }

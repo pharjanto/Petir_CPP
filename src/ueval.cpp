@@ -2464,7 +2464,7 @@ std::int32_t evaluateImpl(const petir_header::tdata& position, std::int32_t side
 
 }
 
-std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMove, std::int32_t alpha, std::int32_t beta, bool opponentPerspective) {
+std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMove, std::int32_t alpha, std::int32_t beta, bool opponentPerspective, [[maybe_unused]] std::int32_t ply) {
     // King + pawn against king is answered exactly by the KPK table. The probe
     // needs a board without pieces other than kings and pawns.
     int kpkScore;
@@ -2486,7 +2486,7 @@ std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMo
             || (mayBeTheoreticalDraw(position) && petir_ueval::isTheoreticalDraw(position, realSideToMove))) {
             return petir_header::drawScore;
         }
-        std::int32_t score = std::clamp(petir_nnue::evaluate(position, realSideToMove), -nnueScoreLimit, nnueScoreLimit);
+        std::int32_t score = std::clamp(petir_nnue::evaluate(position, realSideToMove, ply), -nnueScoreLimit, nnueScoreLimit);
         if (position.fiftyMoveCounter >= 80) {
             score = pas::round(score * (static_cast<double>(101 - position.fiftyMoveCounter) / 20));
         }

@@ -117,12 +117,12 @@ std::int32_t quiescenceSearch(std::int32_t sideToMove, std::int32_t alpha, std::
     if ((!inCheck)) {
         // Stalemate is terminal even when a cached evaluation would fail high.
         if(!hasLegalMoveWhenNotInCheck(position,sideToMove,moveList))return petir_header::drawScore;
-        if(ply>=63)return petir_ueval::evaluate(position,sideToMove,alpha,beta);
+        if(ply>=63)return petir_ueval::evaluate(position,sideToMove,alpha,beta,false,ply);
         if ((staticEval == petir_search::noValue)) {
             // Corrected evaluation; the lazy exit is judged against the window
             // shifted by the correction. A dead draw stays uncorrected.
             const std::int32_t correction = evalCorrection(sideToMove, position);
-            standPat = petir_ueval::evaluate(position, sideToMove, alpha - correction, beta - correction);
+            standPat = petir_ueval::evaluate(position, sideToMove, alpha - correction, beta - correction, false, ply);
             if (standPat != petir_header::drawScore) standPat += correction;
         } else {
             standPat = staticEval;
@@ -172,7 +172,7 @@ std::int32_t quiescenceSearch(std::int32_t sideToMove, std::int32_t alpha, std::
             }
         }
     }
-    if(ply>=63)return petir_ueval::evaluate(position,sideToMove,alpha,beta);
+    if(ply>=63)return petir_ueval::evaluate(position,sideToMove,alpha,beta,false,ply);
     savedPosition = position;
     if (!inCheck && moveCount == 0) {
         return standPat;

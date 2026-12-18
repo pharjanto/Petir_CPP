@@ -964,7 +964,9 @@ bool nextQuiescenceMove(std::int32_t sideToMove, petir_header::tdata& position, 
 }
 namespace petir_ueval {
 void clearEvaluationCaches();
-std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMove, std::int32_t alpha, std::int32_t beta, bool opponentPerspective = false);
+// ply: the search ply of the position on the board (NNUE builds keep
+// accumulators per ply); -1 outside the search.
+std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMove, std::int32_t alpha, std::int32_t beta, bool opponentPerspective = false, std::int32_t ply = -1);
 // Pawn-owner perspective; caller supplies a frontmost passed pawn.
 int passedPawnActivity(const petir_header::tdata& position, int pawnSquare, bool isWhite);
 // Unscaled owner-perspective bonus for neighboring foremost passed pawns.

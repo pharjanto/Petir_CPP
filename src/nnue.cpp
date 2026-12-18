@@ -40,12 +40,18 @@ struct alignas(64) Accumulators {
     std::int16_t black[hiddenSize];
     std::int8_t board[64];
 };
-// The accumulators of the last evaluated position. Every evaluation brings
-// them up to date by the squares that changed, so after a move only two to
-// four squares are worked on. The sums are exact integer sums that never
+// One slot per search ply, holding the accumulators of the last position
+// evaluated at that ply, plus a slot for callers outside the search (ply < 0).
+// An evaluation at ply p starts from whichever of the slots p, p - 1, p - 2
+// and the last one written differs from the board in the fewest squares
+// (usually the previous sibling or the parent, two to four squares), and
+// writes the result into slot p. The sums are exact integer sums that never
 // overflow (loadNet checks the weights), so the order of updates does not
-// matter and they always equal sums built from scratch.
-Accumulators lastEvaluated;
+// matter and every slot always equals sums built from scratch for its board.
+constexpr int plySlots = 64;               // plies 0..63; deeper plies share slot 63
+constexpr int outsideSearchSlot = plySlots;
+Accumulators slots[plySlots + 1];
+int lastWritten = outsideSearchSlot;
 
 // The input of a piece (+1..+6 White, -1..-6 Black, as in tdata::board) on a
 // square, seen from White's and from Black's side.
@@ -81,28 +87,27 @@ inline Vector zeroVector() { return _mm_setzero_si128(); }
 #endif
 constexpr int vectorValues = sizeof(Vector) / sizeof(std::int16_t);
 
-void addInput(std::int16_t* accumulator, int input) {
-    const std::int16_t* row = net.featureWeights[input];
-    for (int index = 0; index < hiddenSize; index += vectorValues) {
-        storeVector(accumulator + index, add16(loadVector(accumulator + index), loadVector(row + index)));
+// Registers worked on at once: a block of the accumulator is loaded once,
+// gets every removed and added row, and is stored once.
+constexpr int blockVectors = 8;
+constexpr int blockValues = blockVectors * vectorValues;
+static_assert(hiddenSize % blockValues == 0);
+
+// target = base - removed rows + added rows (target may be base).
+void applyRows(const std::int16_t* base, std::int16_t* target, const int* removed, int removedCount, const int* added, int addedCount) {
+    for (int block = 0; block < hiddenSize; block += blockValues) {
+        Vector values[blockVectors];
+        for (int part = 0; part < blockVectors; ++part) values[part] = loadVector(base + block + part * vectorValues);
+        for (int index = 0; index < removedCount; ++index) {
+            const std::int16_t* row = net.featureWeights[removed[index]] + block;
+            for (int part = 0; part < blockVectors; ++part) values[part] = subtract16(values[part], loadVector(row + part * vectorValues));
+        }
+        for (int index = 0; index < addedCount; ++index) {
+            const std::int16_t* row = net.featureWeights[added[index]] + block;
+            for (int part = 0; part < blockVectors; ++part) values[part] = add16(values[part], loadVector(row + part * vectorValues));
+        }
+        for (int part = 0; part < blockVectors; ++part) storeVector(target + block + part * vectorValues, values[part]);
     }
-}
-
-void subtractInput(std::int16_t* accumulator, int input) {
-    const std::int16_t* row = net.featureWeights[input];
-    for (int index = 0; index < hiddenSize; index += vectorValues) {
-        storeVector(accumulator + index, subtract16(loadVector(accumulator + index), loadVector(row + index)));
-    }
-}
-
-void addPiece(Accumulators& accumulators, int piece, int square) {
-    addInput(accumulators.white, whiteInput(piece, square));
-    addInput(accumulators.black, blackInput(piece, square));
-}
-
-void removePiece(Accumulators& accumulators, int piece, int square) {
-    subtractInput(accumulators.white, whiteInput(piece, square));
-    subtractInput(accumulators.black, blackInput(piece, square));
 }
 
 void clearAccumulators(Accumulators& accumulators) {
@@ -123,13 +128,25 @@ std::uint64_t changedSquares(const std::int8_t* board, const std::int8_t* otherB
     return ~sameSquares;
 }
 
-void updateToBoard(Accumulators& accumulators, const std::int8_t* board) {
-    for (std::uint64_t changed = changedSquares(board, accumulators.board); changed; changed &= changed - 1) {
+// Sets target to the accumulators of board, starting from base (target may be
+// base); changed = changedSquares(board, base.board).
+void updateFrom(const Accumulators& base, Accumulators& target, const std::int8_t* board, std::uint64_t changed) {
+    int whiteRemoved[64], whiteAdded[64], blackRemoved[64], blackAdded[64];
+    int removedCount = 0, addedCount = 0;
+    for (; changed; changed &= changed - 1) {
         const int square = std::countr_zero(changed);
-        if (accumulators.board[square]) removePiece(accumulators, accumulators.board[square], square);
-        if (board[square]) addPiece(accumulators, board[square], square);
-        accumulators.board[square] = board[square];
+        if (const int piece = base.board[square]) {
+            whiteRemoved[removedCount] = whiteInput(piece, square);
+            blackRemoved[removedCount++] = blackInput(piece, square);
+        }
+        if (const int piece = board[square]) {
+            whiteAdded[addedCount] = whiteInput(piece, square);
+            blackAdded[addedCount++] = blackInput(piece, square);
+        }
     }
+    applyRows(base.white, target.white, whiteRemoved, removedCount, whiteAdded, addedCount);
+    applyRows(base.black, target.black, blackRemoved, removedCount, blackAdded, addedCount);
+    std::memcpy(target.board, board, sizeof(target.board));
 }
 
 // Output layer: sum of clip(x)^2 * weight over both accumulators, then the
@@ -206,7 +223,8 @@ bool loadNet(const unsigned char* data, std::size_t size, std::string& error) {
         return false;
     }
     net = *candidate;
-    clearAccumulators(lastEvaluated);
+    for (Accumulators& slot : slots) clearAccumulators(slot);
+    lastWritten = outsideSearchSlot;
     return true;
 }
 
@@ -220,21 +238,42 @@ bool loadNetFile(const std::string& path, std::string& error) {
     return loadNet(data.data(), data.size(), error);
 }
 
-std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMove) {
-    updateToBoard(lastEvaluated, position.board.values);
+std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMove, std::int32_t ply) {
+    const std::int8_t* board = position.board.values;
+    const int target = ply < 0 ? outsideSearchSlot : std::min(ply, plySlots - 1);
+    // Candidates in order of preference on a tie: the target itself, the
+    // parent, the grandparent, the last slot written.
+    int candidates[4] = {target, target - 1, target - 2, lastWritten};
+    int candidateCount = target == outsideSearchSlot ? 1 : std::min(target, 2) + 1;
+    if (lastWritten != target) candidates[candidateCount++] = lastWritten;
+    int base = target;
+    std::uint64_t changed = changedSquares(board, slots[target].board);
+    for (int index = 1; index < candidateCount && changed; ++index) {
+        const std::uint64_t candidateChanged = changedSquares(board, slots[candidates[index]].board);
+        if (std::popcount(candidateChanged) < std::popcount(changed)) {
+            base = candidates[index];
+            changed = candidateChanged;
+        }
+    }
+    int result = base;
+    if (changed || base != target) {
+        updateFrom(slots[base], slots[target], board, changed);
+        result = target;
+    }
+    lastWritten = result;
 #ifdef PETIR_NNUE_VERIFY
-    if (outputFor(lastEvaluated, sideToMove) != evaluateFromScratch(position, sideToMove)) {
+    if (outputFor(slots[result], sideToMove) != evaluateFromScratch(position, sideToMove)) {
         std::cerr << "NNUE accumulators differ from a fresh build\n";
         std::abort();
     }
 #endif
-    return outputFor(lastEvaluated, sideToMove);
+    return outputFor(slots[result], sideToMove);
 }
 
 std::int32_t evaluateFromScratch(const petir_header::tdata& position, std::int32_t sideToMove) {
     auto fresh = std::make_unique<Accumulators>();
     clearAccumulators(*fresh);
-    updateToBoard(*fresh, position.board.values);
+    updateFrom(*fresh, *fresh, position.board.values, changedSquares(position.board.values, fresh->board));
     return outputFor(*fresh, sideToMove);
 }
 }
