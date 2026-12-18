@@ -14,15 +14,19 @@ Petir NNUE training pipeline
 3. Train (Rust + CUDA, tools/nnue/train): needs the bullet trainer cloned to
    C:\nnue\bullet (path dependency in Cargo.toml) and the CUDA toolkit.
      cargo run --release
-   (768 -> 256) x 2 -> 1, squared clipped ReLU, writes
+     cargo run --release -- petir1024a 1024     (net id, hidden size)
+   (768 -> hidden) x 2 -> 1, squared clipped ReLU, OUTPUT_BUCKETS output layers
+   picked by the number of pieces (petir256a 1, petir256b 8), writes
    C:\nnue\nets\<id>-<superbatch>\quantised.bin. CUDA 13 keeps its DLLs in
    CUDA\v13.5\bin\x64, which must be on PATH.
 
 4. Check (tools/nnue/convert):
-     cargo run --release --bin netcheck -- --net quantised.bin --data C:\nnue\train\check.data
+     cargo run --release --bin netcheck -- --net quantised.bin --hidden 1024 --data C:\nnue\train\check.data
    Loss on the check set (bullet does not compute it), and evals for
    reference_fens.txt with --fens.
 
 5. Engine: copy quantised.bin to nets/ and point PETIR_NNUE_FILE at it (the
-   default is nets/petir256a.nnue). The net is built into the executable.
+   default is nets/petir1024a.nnue) and set PETIR_NNUE_HIDDEN to its width
+   (default 1024; for nets/petir256a.nnue use 256). The net is built into
+   the executable.
    -DPETIR_NNUE=OFF builds the hand-written evaluation.

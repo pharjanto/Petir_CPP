@@ -7,12 +7,14 @@ namespace petir_header { struct tdata; }
 
 // NNUE evaluation, compiled only into PETIR_NNUE builds.
 //
-// Net: (768 -> 256) x 2 -> 1 with squared clipped ReLU, trained with bullet
-// (build/datagen/tools/nnue/train). Inputs are one per piece type, colour and
+// Net: (768 -> H) x 2 -> 1, H = PETIR_NNUE_HIDDEN (256, 512 or 1024; default 1024,
+// the petir1024a net), with squared clipped ReLU and 1 to 8 output
+// buckets picked by the number of pieces on the board, trained with bullet
+// (tools/nnue/train). Inputs are one per piece type, colour and
 // square, seen from each side: from White's view the board as it is, from
 // Black's view flipped top to bottom, with "own" pieces first (index
 // 0..383) and the other side's pieces after them (384..767). The two
-// 256-value accumulators (first layer sums) go to the output layer with the
+// H-value accumulators (first layer sums) go to the output layer with the
 // side to move's half first.
 namespace petir_nnue {
 // When false, evaluation uses the hand-written terms (the selftest checks those).

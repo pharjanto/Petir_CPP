@@ -19,19 +19,31 @@ extern const std::size_t embeddedNetSize;
 
 namespace {
 constexpr int inputCount = 768;
-constexpr int hiddenSize = 256;
+#ifndef PETIR_NNUE_HIDDEN
+#define PETIR_NNUE_HIDDEN 256
+#endif
+constexpr int hiddenSize = PETIR_NNUE_HIDDEN;  // accumulator width, set by CMake (256, 512 or 1024)
 constexpr int otherSideOffset = 384;     // first input of the other side's pieces
 constexpr std::int64_t qa = 255;         // first-layer quantisation, also where the activation clips
 constexpr std::int64_t qb = 64;          // output-layer quantisation
 constexpr std::int64_t evalScale = 400;  // centipawns per unit of net output
 
+// The output layer is picked by the number of pieces on the board, kings and
+// pawns included: bucket = (pieces - 2) / ceil(32 / buckets), as bullet's
+// MaterialCount picks it (8 buckets: 2-5 pieces bucket 0, ..., 30-32
+// bucket 7). The bucket count is read from the net's size; petir256a has one.
+constexpr int maxOutputBuckets = 8;
+
 struct alignas(64) Net {
     std::int16_t featureWeights[inputCount][hiddenSize];
     std::int16_t featureBias[hiddenSize];
-    std::int16_t outputWeights[2 * hiddenSize];  // side to move's accumulator first
-    std::int16_t outputBias;
+    std::int16_t outputWeights[maxOutputBuckets][2 * hiddenSize];  // side to move's accumulator first
+    std::int16_t outputBias[maxOutputBuckets];
+    int outputBuckets;
+    int piecesPerBucket;
 };
-constexpr std::size_t netBytes = sizeof(std::int16_t) * (inputCount * hiddenSize + hiddenSize + 2 * hiddenSize + 1);
+constexpr std::size_t firstLayerBytes = sizeof(std::int16_t) * (inputCount * hiddenSize + hiddenSize);
+constexpr std::size_t bucketBytes = sizeof(std::int16_t) * (2 * hiddenSize + 1);
 Net net;
 
 // First-layer sums from both sides' views, and the board they were built for.
@@ -150,34 +162,55 @@ void updateFrom(const Accumulators& base, Accumulators& target, const std::int8_
 }
 
 // Output layer: sum of clip(x)^2 * weight over both accumulators, then the
-// quantisation is taken out. Each 32-bit lane collects at most 32 pairs of
-// products below 255 * 255 * 127, so no lane overflows.
-std::int32_t output(const std::int16_t* sideToMove, const std::int16_t* otherSide) {
-    Vector sum = zeroVector();
-    auto addHalf = [&sum](const std::int16_t* accumulator, const std::int16_t* weights) {
-        for (int index = 0; index < hiddenSize; index += vectorValues) {
-            const Vector value = clipped(loadVector(accumulator + index));
-            // value * weight fits in 16 bits (loadNet checks |weight| <= 127);
-            // madd multiplies by value once more and adds pairs into 32 bits.
-            sum = add32(sum, multiplyAddPairs(multiply16(value, loadVector(weights + index)), value));
+// quantisation is taken out. The 32-bit lanes are added into a 64-bit total
+// after every 256 values; until then a lane holds at most 64 products below
+// 255 * 255 * 127 (128-bit vectors; 32 with 256-bit ones), so no lane
+// overflows at any hidden size.
+constexpr int outputChunk = 256;
+static_assert(hiddenSize % outputChunk == 0);
+
+std::int32_t output(const std::int16_t* sideToMove, const std::int16_t* otherSide, int bucket) {
+    const std::int16_t* outputWeights = net.outputWeights[bucket];
+    std::int64_t total = 0;
+    auto addHalf = [&total](const std::int16_t* accumulator, const std::int16_t* weights) {
+        for (int chunk = 0; chunk < hiddenSize; chunk += outputChunk) {
+            Vector sum = zeroVector();
+            for (int index = chunk; index < chunk + outputChunk; index += vectorValues) {
+                const Vector value = clipped(loadVector(accumulator + index));
+                // value * weight fits in 16 bits (loadNet checks |weight| <= 127);
+                // madd multiplies by value once more and adds pairs into 32 bits.
+                sum = add32(sum, multiplyAddPairs(multiply16(value, loadVector(weights + index)), value));
+            }
+            alignas(32) std::int32_t lanes[sizeof(Vector) / sizeof(std::int32_t)];
+            std::memcpy(lanes, &sum, sizeof(lanes));
+            for (const std::int32_t lane : lanes) total += lane;
         }
     };
-    addHalf(sideToMove, net.outputWeights);
-    addHalf(otherSide, net.outputWeights + hiddenSize);
-    alignas(32) std::int32_t lanes[sizeof(Vector) / sizeof(std::int32_t)];
-    std::memcpy(lanes, &sum, sizeof(lanes));
-    std::int64_t total = 0;
-    for (const std::int32_t lane : lanes) total += lane;
+    addHalf(sideToMove, outputWeights);
+    addHalf(otherSide, outputWeights + hiddenSize);
     total /= qa;
-    total += net.outputBias;
+    total += net.outputBias[bucket];
     total *= evalScale;
     total /= qa * qb;
     return static_cast<std::int32_t>(total);
 }
 
+// The output bucket for the pieces on the board.
+int outputBucket(const std::int8_t* board) {
+    std::uint64_t emptySquares = 0;
+    for (int part = 0; part < 4; ++part) {
+        const __m128i squares = _mm_loadu_si128(reinterpret_cast<const __m128i*>(board + 16 * part));
+        const auto emptyBytes = static_cast<std::uint16_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(squares, _mm_setzero_si128())));
+        emptySquares |= std::uint64_t(emptyBytes) << (16 * part);
+    }
+    const int pieces = 64 - std::popcount(emptySquares);
+    return std::clamp((pieces - 2) / net.piecesPerBucket, 0, net.outputBuckets - 1);
+}
+
 std::int32_t outputFor(const Accumulators& accumulators, std::int32_t sideToMove) {
-    return sideToMove == petir_header::whiteSide ? output(accumulators.white, accumulators.black)
-                                                 : output(accumulators.black, accumulators.white);
+    const int bucket = outputBucket(accumulators.board);
+    return sideToMove == petir_header::whiteSide ? output(accumulators.white, accumulators.black, bucket)
+                                                 : output(accumulators.black, accumulators.white, bucket);
 }
 
 struct EmbeddedNetLoader {
@@ -192,8 +225,12 @@ struct EmbeddedNetLoader {
 }
 
 bool loadNet(const unsigned char* data, std::size_t size, std::string& error) {
-    if (size < netBytes || size - netBytes >= 64) {
-        error = "net has " + std::to_string(size) + " bytes, expected " + std::to_string(netBytes) + " plus up to 63 bytes of padding";
+    // First layer, then per bucket 512 output weights and later one bias each,
+    // padded to a multiple of 64 bytes (less than one bucket).
+    const int buckets = size < firstLayerBytes ? 0 : static_cast<int>((size - firstLayerBytes) / bucketBytes);
+    if (buckets < 1 || buckets > maxOutputBuckets || size - (firstLayerBytes + buckets * bucketBytes) >= 64) {
+        error = "net has " + std::to_string(size) + " bytes, expected " + std::to_string(firstLayerBytes) + " plus "
+            + std::to_string(bucketBytes) + " per output bucket (1 to " + std::to_string(maxOutputBuckets) + ") plus up to 63 bytes of padding";
         return false;
     }
     auto candidate = std::make_unique<Net>();
@@ -204,8 +241,10 @@ bool loadNet(const unsigned char* data, std::size_t size, std::string& error) {
     };
     read(candidate->featureWeights, sizeof(candidate->featureWeights));
     read(candidate->featureBias, sizeof(candidate->featureBias));
-    read(candidate->outputWeights, sizeof(candidate->outputWeights));
-    read(&candidate->outputBias, sizeof(candidate->outputBias));
+    read(candidate->outputWeights, buckets * sizeof(candidate->outputWeights[0]));
+    read(candidate->outputBias, buckets * sizeof(candidate->outputBias[0]));
+    candidate->outputBuckets = buckets;
+    candidate->piecesPerBucket = (32 + buckets - 1) / buckets;
     // The sums must stay exact in 16 bits: bias plus 32 pieces, and the output
     // layer's clip(x) * weight.
     auto largest = [](const std::int16_t* values, std::size_t count) {
@@ -218,7 +257,7 @@ bool loadNet(const unsigned char* data, std::size_t size, std::string& error) {
         error = "first-layer weights too large for 16-bit sums (bound " + std::to_string(accumulatorBound) + ")";
         return false;
     }
-    if (largest(candidate->outputWeights, 2 * hiddenSize) > 127) {
+    if (largest(&candidate->outputWeights[0][0], buckets * 2 * hiddenSize) > 127) {
         error = "output weights outside -127..127";
         return false;
     }

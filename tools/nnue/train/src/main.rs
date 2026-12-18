@@ -1,75 +1,53 @@
-// First Petir net: (768 -> 256)x2 -> 1, squared clipped ReLU, trained with bullet
-// on the converted datagen positions (see ../convert).
+// Petir net: (768 -> hiddenSize)x2 -> OUTPUT_BUCKETS, squared clipped ReLU, trained with bullet
+// on the converted datagen positions (see ../convert). The output layer used is picked by
+// the number of pieces on the board, kings and pawns included: bucket = (pieces - 2) / 4
+// with 8 buckets (bullet's MaterialCount). petir256a: 1 bucket; petir256b: 8 buckets
+// (H0 against petir256a, -1 Elo); petir256c: 1 bucket, 120 superbatches, cosine LR.
+// Run as petir-train [netId [hiddenSize]] (defaults petir256c, 256).
 //
 // Target = WDL * result + (1 - WDL) * sigmoid(score / SCALE), all from the side to move.
 // Saved as quantised.bin in each checkpoint: l0w [768][256] i16 (x QA), l0b [256] i16 (x QA),
-// l1w [512] i16 (x QB, side-to-move half first), l1b i16 (x QA*QB), padded to 64 bytes.
+// l1w [OUTPUT_BUCKETS][512] i16 (x QB, side-to-move half first), l1b [OUTPUT_BUCKETS] i16
+// (x QA*QB), padded to 64 bytes.
 
 #![allow(non_snake_case)] // camelCase names, as in the engine
 
 use bullet_lib::{
-    game::inputs::Chess768,
+    game::{inputs::Chess768, outputs::MaterialCount},
     nn::optimiser::AdamW,
     trainer::{
         save::SavedFormat,
-        schedule::{TrainingSchedule, TrainingSteps, lr::LrScheduler, wdl},
+        schedule::{TrainingSchedule, TrainingSteps, lr, wdl},
         settings::LocalSettings,
     },
     value::{ValueTrainerBuilder, loader::DirectSequentialDataLoader},
 };
 
-const HIDDEN_SIZE: usize = 256;
+const DEFAULT_HIDDEN_SIZE: usize = 256;
 const SCALE: i32 = 400;
 const QA: i16 = 255;
 const QB: i16 = 64;
+const OUTPUT_BUCKETS: usize = 1;
 
-const NET_ID: &str = "petir256a";
+const DEFAULT_NET_ID: &str = "petir256c";
 const TRAIN_DATA: &str = "C:/nnue/train/train.data";
 const OUTPUT_DIRECTORY: &str = "C:/nnue/nets";
-const SUPERBATCHES: usize = 40; // 100M positions each
+const SUPERBATCHES: usize = 120; // 100M positions each
 const WDL: f32 = 0.2;
 
-// Learning rate START, cut by GAMMA after each superbatch listed in DROPS_AFTER.
-#[derive(Clone, Debug)]
-struct DropsLR;
+// Learning rate: cosine decay from START_LR to FINAL_LR over all superbatches.
+// petir256a/b used 40 superbatches with 0.001, x0.1 after superbatches 30 and 36.
 const START_LR: f32 = 0.001;
-const GAMMA: f32 = 0.1;
-const DROPS_AFTER: [usize; 2] = [30, 36];
-
-impl LrScheduler for DropsLR {
-    fn lr(&self, _batch: usize, superbatch: usize) -> f32 {
-        let drops = DROPS_AFTER.iter().filter(|&&after| superbatch > after).count();
-        START_LR * GAMMA.powi(drops as i32)
-    }
-
-    fn colourful(&self) -> String {
-        format!("start {START_LR}, x{GAMMA} after superbatches {DROPS_AFTER:?}")
-    }
-}
+const FINAL_LR: f32 = 0.001 * 0.00243; // 0.3^5
 
 fn main() {
-    let mut trainer = ValueTrainerBuilder::default()
-        .dual_perspective()
-        .optimiser(AdamW) // default AdamW clips weights to [-1.98, 1.98]
-        .inputs(Chess768)
-        .save_format(&[
-            SavedFormat::id("l0w").round().quantise::<i16>(QA),
-            SavedFormat::id("l0b").round().quantise::<i16>(QA),
-            SavedFormat::id("l1w").round().quantise::<i16>(QB),
-            SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
-        ])
-        .loss_fn(|output, target| output.sigmoid().squared_error(target))
-        .build(|builder, stmInputs, ntmInputs| {
-            let l0 = builder.new_affine("l0", 768, HIDDEN_SIZE);
-            let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, 1);
-
-            let stmHidden = l0.forward(stmInputs).screlu();
-            let ntmHidden = l0.forward(ntmInputs).screlu();
-            l1.forward(stmHidden.concat(ntmHidden))
-        });
+    // petir-train [netId [hiddenSize]], e.g. petir-train petir512a 512
+    let args: Vec<String> = std::env::args().collect();
+    let netId = args.get(1).cloned().unwrap_or(DEFAULT_NET_ID.to_string());
+    let hiddenSize: usize = args.get(2).map_or(DEFAULT_HIDDEN_SIZE, |value| value.parse().expect("hiddenSize"));
 
     let schedule = TrainingSchedule {
-        net_id: NET_ID.to_string(),
+        net_id: netId,
         eval_scale: SCALE as f32,
         steps: TrainingSteps {
             batch_size: 16_384,
@@ -78,8 +56,8 @@ fn main() {
             end_superbatch: SUPERBATCHES,
         },
         wdl_scheduler: wdl::ConstantWDL { value: WDL },
-        lr_scheduler: DropsLR,
-        save_rate: 5,
+        lr_scheduler: lr::CosineDecayLR { initial_lr: START_LR, final_lr: FINAL_LR, final_superbatch: SUPERBATCHES },
+        save_rate: 10,
     };
 
     // bullet's own validation loss is not implemented; petir-netcheck scores checkpoints on check.data.
@@ -87,5 +65,50 @@ fn main() {
 
     let dataLoader = DirectSequentialDataLoader::new(&[TRAIN_DATA]);
 
-    trainer.run(&schedule, &settings, &dataLoader);
+    // bullet refuses MaterialCount with a single bucket, so that case is the plain model.
+    if OUTPUT_BUCKETS == 1 {
+        let mut trainer = ValueTrainerBuilder::default()
+            .dual_perspective()
+            .optimiser(AdamW) // default AdamW clips weights to [-1.98, 1.98]
+            .inputs(Chess768)
+            .save_format(&[
+                SavedFormat::id("l0w").round().quantise::<i16>(QA),
+                SavedFormat::id("l0b").round().quantise::<i16>(QA),
+                SavedFormat::id("l1w").round().quantise::<i16>(QB),
+                SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
+            ])
+            .loss_fn(|output, target| output.sigmoid().squared_error(target))
+            .build(|builder, stmInputs, ntmInputs| {
+                let l0 = builder.new_affine("l0", 768, hiddenSize);
+                let l1 = builder.new_affine("l1", 2 * hiddenSize, 1);
+
+                let stmHidden = l0.forward(stmInputs).screlu();
+                let ntmHidden = l0.forward(ntmInputs).screlu();
+                l1.forward(stmHidden.concat(ntmHidden))
+            });
+        trainer.run(&schedule, &settings, &dataLoader);
+    } else {
+        let mut trainer = ValueTrainerBuilder::default()
+            .dual_perspective()
+            .optimiser(AdamW)
+            .inputs(Chess768)
+            .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
+            .save_format(&[
+                SavedFormat::id("l0w").round().quantise::<i16>(QA),
+                SavedFormat::id("l0b").round().quantise::<i16>(QA),
+                // Transposed: each bucket's 512 weights together.
+                SavedFormat::id("l1w").round().quantise::<i16>(QB).transpose(),
+                SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
+            ])
+            .loss_fn(|output, target| output.sigmoid().squared_error(target))
+            .build(|builder, stmInputs, ntmInputs, outputBuckets| {
+                let l0 = builder.new_affine("l0", 768, hiddenSize);
+                let l1 = builder.new_affine("l1", 2 * hiddenSize, OUTPUT_BUCKETS);
+
+                let stmHidden = l0.forward(stmInputs).screlu();
+                let ntmHidden = l0.forward(ntmInputs).screlu();
+                l1.forward(stmHidden.concat(ntmHidden)).select(outputBuckets)
+            });
+        trainer.run(&schedule, &settings, &dataLoader);
+    }
 }
