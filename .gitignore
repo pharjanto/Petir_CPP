@@ -3,3 +3,4 @@ build/
 petir_check
 petir_sanitize
 __pycache__/
+out/

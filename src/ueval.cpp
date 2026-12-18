@@ -18,6 +18,11 @@
 //   good for Black. It is turned to sideToMove's point of view at the end.
 #include "petir.hpp"
 #include "kpk.hpp"
+#ifdef PETIR_NNUE
+#include "nnue.hpp"
+// Net scores stay well away from mate scores.
+constexpr std::int32_t nnueScoreLimit = 9000;
+#endif
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -2468,6 +2473,26 @@ std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMo
         if (!kpkScore) return petir_header::drawScore;
         return opponentPerspective ? -kpkScore : kpkScore;
     }
+#ifdef PETIR_NNUE
+    // NNUE build: the net gives the score; kept from the hand-written
+    // evaluation are the dead draws and the fade over the last 20 plies
+    // before the 50-move rule, which the net cannot see. Rule-based scaling
+    // (drawish material, likely draws) is left out: the net learned scores
+    // that already include it.
+    if (petir_nnue::enabled) {
+        const std::int32_t realSideToMove = opponentPerspective ? 3 - sideToMove : sideToMove;
+        bool likelyDraw = false;
+        if (((position.blackPawns | position.whitePawns) == 0 && petir_ueval::isMaterialDraw(position, likelyDraw))
+            || (mayBeTheoreticalDraw(position) && petir_ueval::isTheoreticalDraw(position, realSideToMove))) {
+            return petir_header::drawScore;
+        }
+        std::int32_t score = std::clamp(petir_nnue::evaluate(position, realSideToMove), -nnueScoreLimit, nnueScoreLimit);
+        if (position.fiftyMoveCounter >= 80) {
+            score = pas::round(score * (static_cast<double>(101 - position.fiftyMoveCounter) / 20));
+        }
+        return opponentPerspective ? -score : score;
+    }
+#endif
 #if defined(_MSC_VER) && defined(_M_X64)
     // Select once per evaluation instead of dispatching at every bit count.
     if (hasNativePopcount) {

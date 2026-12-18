@@ -4,8 +4,14 @@
 #include "search_history.hpp"
 #include <algorithm>
 #include <sstream>
+#ifdef PETIR_NNUE
+#include "nnue.hpp"
+#endif
 namespace petir {
 int selfTest() {
+#ifdef PETIR_NNUE
+    petir_nnue::enabled=false; // the fixtures below check the hand-written evaluation
+#endif
     int failures=0,checks=0;
     auto check=[&](bool passed,const std::string& message) {++checks;if(!passed) {++failures;std::cerr<<"FAIL: "<<message<<'\n';}};
     using namespace petir_header;

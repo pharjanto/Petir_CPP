@@ -1,0 +1,30 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace petir_header { struct tdata; }
+
+// NNUE evaluation, compiled only into PETIR_NNUE builds.
+//
+// Net: (768 -> 256) x 2 -> 1 with squared clipped ReLU, trained with bullet
+// (build/datagen/tools/nnue/train). Inputs are one per piece type, colour and
+// square, seen from each side: from White's view the board as it is, from
+// Black's view flipped top to bottom, with "own" pieces first (index
+// 0..383) and the other side's pieces after them (384..767). The two
+// 256-value accumulators (first layer sums) go to the output layer with the
+// side to move's half first.
+namespace petir_nnue {
+// When false, evaluation uses the hand-written terms (the selftest checks those).
+extern bool enabled;
+// Reads a net in bullet's quantised.bin layout. Returns false and sets error
+// when the data does not fit the net shape.
+bool loadNet(const unsigned char* data, std::size_t size, std::string& error);
+bool loadNetFile(const std::string& path, std::string& error);
+// Net output in centipawns for sideToMove (1 White, 2 Black), which must be
+// the side actually to move in the position. Reuses the accumulators of the
+// previous call and updates only the squares that changed since then.
+std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMove);
+// The same output with the accumulators built from scratch (tests).
+std::int32_t evaluateFromScratch(const petir_header::tdata& position, std::int32_t sideToMove);
+}

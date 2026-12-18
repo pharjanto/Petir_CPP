@@ -1,6 +1,9 @@
 #include "engine.hpp"
 #include "order_stats.hpp"
 #include "hash_stats.hpp"
+#ifdef PETIR_NNUE
+#include "nnue.hpp"
+#endif
 #include <algorithm>
 #include <condition_variable>
 #include <mutex>
@@ -410,6 +413,18 @@ int main(int argc,char** argv) {
             int sideToMove=1;auto position=petir::fromFen(argc>2?argv[2]:petir::startFen,sideToMove);
             std::cout<<petir_ueval::evaluate(position,sideToMove,-20500,20500)<<" cp; hash "<<position.hashKey<<"; book move "<<petir::moveText(petir_opening_book::findBookMove(position,sideToMove),position,sideToMove)<<'\n';return 0;
         }
+#ifdef PETIR_NNUE
+        // Raw net output for the side to move, updated from the previous call's
+        // accumulators and built from scratch, one line per FEN read from stdin.
+        if(argc>1 && std::string(argv[1])=="--nnue-eval") {
+            for(std::string fen;std::getline(std::cin,fen);) {
+                if(fen.find_first_not_of(" \t\r")==std::string::npos)continue;
+                int sideToMove=1;const auto position=petir::fromFen(fen,sideToMove);
+                std::cout<<petir_nnue::evaluate(position,sideToMove)<<' '<<petir_nnue::evaluateFromScratch(position,sideToMove)<<" | "<<fen<<'\n';
+            }
+            return 0;
+        }
+#endif
         if(argc>2 && std::string(argv[1])=="--learn-pgn") {petir_opening_book::learnFromPgn(argv[2]);return 0;}
         if(argc>1 && std::string(argv[1])=="--help") {std::cout<<"Petir C++20 64-bit engine. Default: UCI; send xboard for WinBoard.\n--selftest | --perft DEPTH [FEN] | --eval [FEN] | --learn-pgn FILE\n--book-dir DIRECTORY selects the legacy white.book and black.book files.\n";return 0;}
         Console{}.run();
