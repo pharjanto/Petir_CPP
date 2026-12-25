@@ -4,15 +4,24 @@
 // against. N (1 for petir256a, 8 for petir256b) is read from the file size; the bucket is
 // (pieces on the board - 2) / ceil(32 / N), as bullet's MaterialCount picks it.
 //
+// The kind of inputs (petir-train's inputs argument) is read from the net: the file size
+// gives the number of 768-input sets, and a mirrored net has nothing in its weights for the
+// own king on files e-h, which never occurs in training. It is printed to stderr.
+//
 //   netcheck --net quantised.bin [--hidden 256] --data check.data [--wdl 0.2] [--fens file]
 //
-// Loss = mean (sigmoid(eval / 400) - target)^2, target = wdl * result + (1 - wdl) * sigmoid(score / 400),
-// as in training; also shown for wdl 0 (score only) and wdl 1 (result only).
+// Loss = mean (sigmoid(eval / K) - target)^2, target = wdl * result + (1 - wdl) * sigmoid(score / K),
+// as in training; also shown for wdl 0 (score only) and wdl 1 (result only). K is the win
+// scale, --win-scale (default 400); give the value the net was trained with.
+//
+//   netcheck --fit-scale train.data      the K that fits the file's results to its scores
 //
 // Error bars by game: the check set (check.data) is shuffled, so this mode reads the
 // original datagen files of the check set instead, where each game's positions are stored
 // in order. Positions of one game share its result, so the standard errors treat a game,
 // not a position, as one sample. With --net2 it also prints net2 - net and its error.
+// It also prints the mean of eval - score (side to move): on petir-convert --probe's
+// check-capture.raw that is the net's lean above the best quiet move's value.
 //
 //   netcheck --net a.bin [--hidden 256] [--net2 b.bin --hidden2 1024]
 //            --raw C:\nnue\data --files C:\nnue\train\holdout.txt [--resamples 1000]
@@ -32,27 +41,61 @@ const SCALE: i64 = 400;
 const QA: i64 = 255;
 const QB: i64 = 64;
 
+// The zone of a side's own king after mirroring, seen from that side: files a-d, rank 1
+// first. The same table is in src/nnue.cpp and ../../train/src/main.rs.
+#[rustfmt::skip]
+const KING_ZONES_4: [usize; 32] = [
+    0, 0, 0, 1,
+    2, 2, 2, 2,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+];
+// Weights that training never touches decay to 0 or +-1; used rows have some in the hundreds.
+const UNUSED_WEIGHT_LIMIT: u16 = 16;
+
 struct Net {
-    featureWeights: Vec<i16>, // [768][hiddenSize]
+    featureWeights: Vec<i16>, // [inputSets][768][hiddenSize]
     featureBias: Vec<i16>,    // [hiddenSize]
     outputWeights: Vec<i16>,  // [buckets][2 * hiddenSize], side to move first
     outputBias: Vec<i16>,     // [buckets]
     buckets: usize,
     hiddenSize: usize,
+    inputSets: usize, // 1, or 4 with one set per king zone
+    mirrored: bool,
 }
 
 impl Net {
     fn load(path: &str, hiddenSize: usize) -> Net {
         let bytes = std::fs::read(path).expect("cannot read net");
         let values: Vec<i16> = bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect();
-        // The file is padded to a multiple of 64 bytes, less than one bucket's worth.
-        let firstLayer = 768 * hiddenSize + hiddenSize;
+        // The file is padded to a multiple of 64 bytes, less than one bucket's worth. An
+        // input set is far larger than all output buckets together, so the size decides both.
+        let perSet = 768 * hiddenSize;
         let perBucket = 2 * hiddenSize + 1;
+        let inputSets = values.len() / perSet;
+        assert!([1, 4].contains(&inputSets), "net size {} does not fit this shape", bytes.len());
+        let firstLayer = inputSets * perSet + hiddenSize;
         assert!(values.len() >= firstLayer + perBucket, "net size {} does not fit this shape", bytes.len());
         let buckets = (values.len() - firstLayer) / perBucket;
         let needed = firstLayer + buckets * perBucket;
         assert!(bytes.len() - 2 * needed < 64 && (1..=32).contains(&buckets), "net size {} does not fit this shape", bytes.len());
-        let (featureWeights, rest) = values.split_at(768 * hiddenSize);
+        let (featureWeights, rest) = values.split_at(inputSets * perSet);
+        let largestOwnKingWeight = (0..inputSets * 64)
+            .filter(|index| index % 8 > 3)
+            .flat_map(|index| {
+                let row = 768 * (index / 64) + 64 * 5 + index % 64;
+                &featureWeights[row * hiddenSize..(row + 1) * hiddenSize]
+            })
+            .map(|weight| weight.unsigned_abs())
+            .max()
+            .unwrap();
+        let mirrored = largestOwnKingWeight <= UNUSED_WEIGHT_LIMIT;
+        assert!(mirrored || inputSets == 1, "a net with king zones must be mirrored");
+        eprintln!("{path}: {} inputs, {inputSets} input set(s), {buckets} output bucket(s)", if mirrored { "mirrored" } else { "plain" });
         let (featureBias, rest) = rest.split_at(hiddenSize);
         let (outputWeights, rest) = rest.split_at(buckets * 2 * hiddenSize);
         Net {
@@ -62,7 +105,18 @@ impl Net {
             outputBias: rest[..buckets].to_vec(),
             buckets,
             hiddenSize,
+            inputSets,
+            mirrored,
         }
+    }
+
+    // First input of the set for a side's own king (square seen from that side), and the
+    // flip of every square in that side's view.
+    fn viewOf(&self, kingSquare: usize) -> (usize, usize) {
+        let flip = if self.mirrored && kingSquare % 8 > 3 { 7 } else { 0 };
+        let square = kingSquare ^ flip;
+        let set = if self.inputSets == 1 { 0 } else { KING_ZONES_4[square / 8 * 4 + square % 8] };
+        (768 * set, flip)
     }
 
     // Eval in centipawns from the side to move, for a side-to-move-relative board.
@@ -70,13 +124,15 @@ impl Net {
         let mut us: Vec<i16> = self.featureBias.clone();
         let mut them: Vec<i16> = self.featureBias.clone();
         let mut pieces = 0;
+        let (usSet, usFlip) = self.viewOf(usize::from(board.our_ksq()));
+        let (themSet, themFlip) = self.viewOf(usize::from(board.opp_ksq()));
         for (piece, square) in *board {
             pieces += 1;
             let colour = usize::from(piece & 8 > 0);
             let pieceType = usize::from(piece & 7);
             let square = usize::from(square);
-            let usFeature = [0, 384][colour] + 64 * pieceType + square;
-            let themFeature = [384, 0][colour] + 64 * pieceType + (square ^ 56);
+            let usFeature = usSet + [0, 384][colour] + 64 * pieceType + (square ^ usFlip);
+            let themFeature = themSet + [384, 0][colour] + 64 * pieceType + (square ^ 56 ^ themFlip);
             for index in 0..self.hiddenSize {
                 us[index] += self.featureWeights[usFeature * self.hiddenSize + index];
                 them[index] += self.featureWeights[themFeature * self.hiddenSize + index];
@@ -105,13 +161,87 @@ fn sigmoid(value: f64) -> f64 {
     1.0 / (1.0 + (-value).exp())
 }
 
+// Centipawns per unit of log-odds when an eval or a score is read as a win chance:
+// --win-scale, the value the net was trained with (petir-train's winScale, 400 by default).
+static WIN_SCALE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+
+fn winChance(centipawns: f64) -> f64 {
+    sigmoid(centipawns / WIN_SCALE.get().copied().unwrap_or(SCALE as f64))
+}
+
+// --fit-scale: the win scale K that best fits game results to sigmoid(score / K) over a
+// whole bulletformat file (least squares, scores binned by the centipawn), and the actual
+// result of the side to move by score. Train with petir-train's winScale set to K, so the
+// score and result targets agree and the net keeps the units of the data's scores.
+fn fitScale(path: &str) {
+    use std::io::Read;
+    const LIMIT: i32 = 3000;
+    let mut counts = vec![0u64; (2 * LIMIT + 1) as usize];
+    let mut resultSums = vec![0.0f64; (2 * LIMIT + 1) as usize];
+    let mut file = std::io::BufReader::with_capacity(1 << 24, std::fs::File::open(path).expect("cannot read data"));
+    let mut chunk = vec![0u8; 32 << 16];
+    let mut total = 0u64;
+    loop {
+        let mut filled = 0;
+        while filled < chunk.len() {
+            let read = file.read(&mut chunk[filled..]).expect("read error");
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        for record in chunk[..filled - filled % 32].chunks_exact(32) {
+            let score = i32::from(i16::from_le_bytes([record[24], record[25]]));
+            total += 1;
+            if score.abs() <= LIMIT {
+                let index = (score + LIMIT) as usize;
+                counts[index] += 1;
+                resultSums[index] += f64::from(record[26]) / 2.0;
+            }
+        }
+        if filled < chunk.len() {
+            break;
+        }
+    }
+    println!("{path}: {total} positions");
+    for limit in [1000, LIMIT] {
+        let loss = |scale: f64| {
+            let mut sum = 0.0;
+            for score in -limit..=limit {
+                let index = (score + LIMIT) as usize;
+                if counts[index] > 0 {
+                    let mean = resultSums[index] / counts[index] as f64;
+                    sum += counts[index] as f64 * (sigmoid(f64::from(score) / scale) - mean).powi(2);
+                }
+            }
+            sum
+        };
+        let best = (100..=800).min_by(|&a, &b| loss(f64::from(a)).total_cmp(&loss(f64::from(b)))).unwrap();
+        let used: u64 = (-limit..=limit).map(|score| counts[(score + LIMIT) as usize]).sum();
+        println!("  |score| <= {limit}: best win scale {best} cp ({used} positions)");
+    }
+    println!("  score band       positions  actual result  sigmoid(s/400)");
+    for centre in (100..=600).step_by(100) {
+        let (mut count, mut sum) = (0u64, 0.0);
+        for score in centre - 25..=centre + 25 {
+            for signed in [score, -score] {
+                let index = (signed + LIMIT) as usize;
+                // Seen from the side ahead: a -score position's result counts as 1 - result.
+                count += counts[index];
+                sum += if signed > 0 { resultSums[index] } else { counts[index] as f64 - resultSums[index] };
+            }
+        }
+        println!("  {:>4} +- 25 cp {:>12} {:>13.3} {:>15.3}", centre, count, sum / count as f64, sigmoid(f64::from(centre) / 400.0));
+    }
+}
+
 const LOSS_NAMES: [&str; 3] = ["blended", "score-only", "result-only"];
 
 // The net's eval and its three losses on one position: blended (wdl), score only, result only.
 fn positionLosses(net: &Net, board: &ChessBoard, wdl: f64) -> (i32, [f64; 3]) {
     let eval = net.evaluate(board);
-    let predicted = sigmoid(eval as f64 / SCALE as f64);
-    let scoreTarget = sigmoid(board.score as f64 / SCALE as f64);
+    let predicted = winChance(eval as f64);
+    let scoreTarget = winChance(board.score as f64);
     let result = board.result as f64 / 2.0;
     let losses = [wdl, 0.0, 1.0].map(|blend| {
         let target = blend * result + (1.0 - blend) * scoreTarget;
@@ -120,9 +250,21 @@ fn positionLosses(net: &Net, board: &ChessBoard, wdl: f64) -> (i32, [f64; 3]) {
     (eval, losses)
 }
 
+// |score| bands for the eval - score bias, in centipawns.
+const BAND_LIMITS: [i32; 4] = [100, 300, 1000, i32::MAX];
+const BAND_NAMES: [&str; 4] = ["|score| 0-100", "100-300", "300-1000", "over 1000"];
+
+fn bandOf(score: i32) -> usize {
+    BAND_LIMITS.iter().position(|&limit| score.abs() <= limit).unwrap()
+}
+
 struct Game {
     positions: f64,
-    lossSums: Vec<[f64; 3]>, // per net
+    lossSums: Vec<[f64; 3]>,       // per net
+    biasSums: Vec<f64>,            // per net: eval - score, centipawns, side to move
+    probabilityBiasSums: Vec<f64>, // per net: sigmoid(eval) - sigmoid(score)
+    bandPositions: [f64; 4],
+    bandBiasSums: Vec<[f64; 4]>, // per net: eval - score by |score| band
 }
 
 // Mean of per-game sums over all positions (sum of values / sum of positions), and its
@@ -171,17 +313,31 @@ fn checkByGame(nets: &[&Net], directory: &str, listPath: &str, wdl: f64, resampl
             let newGame = previous.is_none_or(|(result, moveNumber, pieces)| key.0 != result || key.1 < moveNumber || key.2 > pieces);
             previous = Some(key);
             if newGame {
-                games.push(Game { positions: 0.0, lossSums: vec![[0.0; 3]; nets.len()] });
+                games.push(Game {
+                    positions: 0.0,
+                    lossSums: vec![[0.0; 3]; nets.len()],
+                    biasSums: vec![0.0; nets.len()],
+                    probabilityBiasSums: vec![0.0; nets.len()],
+                    bandPositions: [0.0; 4],
+                    bandBiasSums: vec![[0.0; 4]; nets.len()],
+                });
             }
             let game = games.last_mut().unwrap();
             let board = record::toBullet(&position);
             game.positions += 1.0;
+            let band = bandOf(i32::from(board.score));
+            game.bandPositions[band] += 1.0;
+            let scoreProbability = winChance(board.score as f64);
             let mut losses = [[0.0f64; 3]; 2];
             for (index, net) in nets.iter().enumerate() {
-                losses[index] = positionLosses(net, &board, wdl).1;
+                let (eval, positionLoss) = positionLosses(net, &board, wdl);
+                losses[index] = positionLoss;
                 for kind in 0..3 {
                     game.lossSums[index][kind] += losses[index][kind];
                 }
+                game.biasSums[index] += f64::from(eval - i32::from(board.score));
+                game.probabilityBiasSums[index] += winChance(eval as f64) - scoreProbability;
+                game.bandBiasSums[index][band] += f64::from(eval - i32::from(board.score));
             }
             for kind in 0..3 {
                 positionSquares[kind] += (losses[1][kind] - losses[0][kind]).powi(2);
@@ -206,11 +362,36 @@ fn checkByGame(nets: &[&Net], directory: &str, listPath: &str, wdl: f64, resampl
                 format!("{} {:.6} +- {:.6}", LOSS_NAMES[kind], mean, error)
             })
             .collect();
-        println!("{label}: {}", parts.join(", "));
+        let biasSums: Vec<f64> = games.iter().map(|game| game.biasSums[index]).collect();
+        let (bias, biasError) = meanByGame(&biasSums, &positions);
+        println!("{label}: {}, eval - score {:+.1} +- {:.1} cp", parts.join(", "), bias, biasError);
+        let probabilitySums: Vec<f64> = games.iter().map(|game| game.probabilityBiasSums[index]).collect();
+        let (probabilityBias, probabilityError) = meanByGame(&probabilitySums, &positions);
+        let bands: Vec<String> = (0..4)
+            .map(|band| {
+                let sums: Vec<f64> = games.iter().map(|game| game.bandBiasSums[index][band]).collect();
+                let counts: Vec<f64> = games.iter().map(|game| game.bandPositions[band]).collect();
+                let (mean, error) = meanByGame(&sums, &counts);
+                format!("{} {:+.1} +- {:.1}", BAND_NAMES[band], mean, error)
+            })
+            .collect();
+        println!(
+            "  {label} bias: win probability {:+.2} +- {:.2} points; cp by band: {}",
+            100.0 * probabilityBias,
+            100.0 * probabilityError,
+            bands.join(", ")
+        );
     }
+    let bandCounts: Vec<String> = (0..4)
+        .map(|band| format!("{} {:.1}%", BAND_NAMES[band], 100.0 * games.iter().map(|game| game.bandPositions[band]).sum::<f64>() / total))
+        .collect();
+    println!("  positions by band: {}", bandCounts.join(", "));
     if nets.len() < 2 {
         return;
     }
+    let biasDifferences: Vec<f64> = games.iter().map(|game| game.biasSums[1] - game.biasSums[0]).collect();
+    let (biasDifference, biasDifferenceError) = meanByGame(&biasDifferences, &positions);
+    println!("net2 - net, eval - score: {biasDifference:+.1} +- {biasDifferenceError:.1} cp (error by game)");
 
     // net2 - net, paired on the same positions. Bootstrap: resample whole games.
     println!("net2 - net (negative: net2 better); error by game, by position as if positions were independent, and a bootstrap 95% interval over {resamples} game resamples");
@@ -252,6 +433,13 @@ fn checkByGame(nets: &[&Net], directory: &str, listPath: &str, wdl: f64, resampl
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let option = |key: &str| args.iter().position(|arg| arg == key).map(|index| args[index + 1].clone());
+    if let Some(value) = option("--win-scale") {
+        WIN_SCALE.set(value.parse().expect("--win-scale centipawns")).unwrap();
+    }
+    if let Some(path) = option("--fit-scale") {
+        fitScale(&path);
+        return;
+    }
     let hiddenSize: usize = option("--hidden").map_or(DEFAULT_HIDDEN_SIZE, |value| value.parse().unwrap());
     let net = Net::load(&option("--net").expect("--net quantised.bin"), hiddenSize);
     let wdl: f64 = option("--wdl").map_or(0.2, |value| value.parse().unwrap());

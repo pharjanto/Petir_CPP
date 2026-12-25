@@ -4,6 +4,25 @@
 use bulletformat::ChessBoard;
 
 pub const RECORD_SIZE: usize = 32;
+// Byte offsets: result, side to move, and the last two bytes, the fifty-move clock
+// (halfmoves since a capture or pawn move) and the move number.
+pub const RESULT: usize = 26;
+pub const SIDE_TO_MOVE: usize = 27;
+pub const FULL_MOVE_NUMBER: usize = 31;
+pub const HALFMOVE_CLOCK: usize = 30;
+
+// Probe records (datagen --probe, wNN_probe.dat): a 32-byte record, then fullScore i16,
+// netEval i16, game u32, ply u16, kind u8, moveType u8, capturedType u8, fullDepth u8,
+// quietDepth u8, quietMoveCount u8. Kind 0: the best move is quiet, the record is the
+// normal one. Kind 1: a capture or promotion is best, the record's score is the value
+// of the best quiet move (a second search limited to quiet root moves).
+pub const PROBE_SIZE: usize = 48;
+pub const PROBE_GAME: usize = 36;
+pub const PROBE_KIND: usize = 42;
+
+// Set in bullet's ChessBoard.extra[0] for capture-best positions; petir-train gives
+// them WDL 0, so they train on their score alone. bullet itself never reads extra.
+pub const CAPTURE_BEST_FLAG: u8 = 1;
 
 // One Petir record, decoded. Bitboards in bullet's order: White, Black, P, N, B, R, Q, K.
 pub struct Position {
@@ -64,6 +83,21 @@ pub fn decode(bytes: &[u8; RECORD_SIZE]) -> Result<Position, usize> {
         return Err(6);
     }
     Ok(Position { boards, whiteScore, result, sideToMove })
+}
+
+// The side (0 White, 1 Black) with enough pieces to mate a bare king, as in datagen: a
+// rook or queen, bishops on both square colours, or a bishop and a knight.
+pub fn matesBareKing(position: &Position) -> Option<usize> {
+    const DARK_SQUARES: u64 = 0xaa55_aa55_aa55_aa55;
+    (0..2).find(|&side| {
+        let own = position.boards[side];
+        let bishops = own & position.boards[4];
+        let heavy = own & (position.boards[5] | position.boards[6]);
+        position.boards[1 - side].count_ones() == 1
+            && (heavy != 0
+                || (bishops & DARK_SQUARES != 0 && bishops & !DARK_SQUARES != 0)
+                || (bishops != 0 && own & position.boards[3] != 0))
+    })
 }
 
 pub fn toBullet(position: &Position) -> ChessBoard {
