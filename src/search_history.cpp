@@ -12,7 +12,7 @@ pas::Array<pas::Array<std::int32_t, 0, 63>, pas::negate(6), 6> historySucceeded{
 // -historyLimit and shrinks as the entry nears that limit.
 static std::int32_t historyStep(std::int32_t entry, std::int32_t bonus) {return bonus - entry * std::abs(bonus) / petir_header::historyLimit;}
 
-std::int32_t historyBonus(std::int32_t plies) {return std::min(pas::mul(plies, plies), petir_header::historyLimit / 4);}
+std::int32_t historyBonus(std::int32_t plies) {return std::clamp(160 * plies, 0, 1600);}
 
 petir_header::piece_to_history* continuationTable(std::int32_t ply) {
     if ((ply < 0) || (currentMove[ply] == petir_header::noMove)) return nullptr;

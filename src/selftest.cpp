@@ -1046,7 +1046,7 @@ int selfTest() {
         const auto& ordering=color==1?whiteHistory:blackHistory;
         const int code=(castleMove>>7)&127;
         check(castleMove!=0 && rootBestMove==castleMove && score>=-19000,"castling root cutoff returns the legal castle "+std::string(text));
-        check(ordering[color==1?6:-6][code]==1 && firstKillers[0]==castleMove,"castling root cutoff updates king history and killers "+std::string(text));
+        check(ordering[color==1?6:-6][code]==petir_search::historyBonus(1) && firstKillers[0]==castleMove,"castling root cutoff updates king history and killers "+std::string(text));
         check(isConsistent(castleRoot),"castling root search preserves its input board "+std::string(text));
     }
     for(char piece:std::string("qnbr")) {

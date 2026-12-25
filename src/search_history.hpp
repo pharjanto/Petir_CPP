@@ -15,8 +15,8 @@
 #include "petir.hpp"
 
 namespace petir_search {
-// The bonus for a quiet move that was best or cut off with plies left: the
-// original plies*plies step, capped well inside the history limit.
+// The bonus for a quiet move that was best or cut off with plies left: 160 per
+// ply, at most 1600 (from 10 plies), about a tenth of the history limit.
 std::int32_t historyBonus(std::int32_t plies);
 
 // The continuation-history table of the move made at ply; none above the
