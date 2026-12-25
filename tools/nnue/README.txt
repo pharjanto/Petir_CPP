@@ -26,7 +26,7 @@ Petir NNUE training pipeline
    reference_fens.txt with --fens.
 
 5. Engine: copy quantised.bin to nets/ and point PETIR_NNUE_FILE at it (the
-   default is nets/petir1024a.nnue) and set PETIR_NNUE_HIDDEN to its width
+   default is nets/petir1024R553.nnue) and set PETIR_NNUE_HIDDEN to its width
    (default 1024; for nets/petir256a.nnue use 256). The net is built into
    the executable.
    -DPETIR_NNUE=OFF builds the hand-written evaluation.
