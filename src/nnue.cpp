@@ -161,33 +161,39 @@ void updateFrom(const Accumulators& base, Accumulators& target, const std::int8_
     std::memcpy(target.board, board, sizeof(target.board));
 }
 
-// Output layer: sum of clip(x)^2 * weight over both accumulators, then the
-// quantisation is taken out. The 32-bit lanes are added into a 64-bit total
-// after every 256 values; until then a lane holds at most 64 products below
-// 255 * 255 * 127 (128-bit vectors; 32 with 256-bit ones), so no lane
-// overflows at any hidden size.
-constexpr int outputChunk = 256;
-static_assert(hiddenSize % outputChunk == 0);
+// Sum of clip(x)^2 * weight over one accumulator. A 32-bit lane collects
+// hiddenSize / lanes products below 255 * 255 * 127, so it cannot overflow
+// before the lanes are added into the 64-bit total.
+constexpr int outputLanes = sizeof(Vector) / sizeof(std::int32_t);
+static_assert(std::int64_t(hiddenSize / outputLanes) * qa * qa * 127 < (std::int64_t(1) << 31));
+static_assert(hiddenSize % (4 * vectorValues) == 0);
+std::int64_t outputHalf(const std::int16_t* accumulator, const std::int16_t* weights) {
+    // value * weight fits in 16 bits (loadNet checks |weight| <= 127); it is
+    // then multiplied by value once more.
+    auto addTo = [&](Vector sum, int index) {
+        const Vector value = clipped(loadVector(accumulator + index));
+        return add32(sum, multiplyAddPairs(multiply16(value, loadVector(weights + index)), value));
+    };
+    Vector sum0 = zeroVector(), sum1 = sum0, sum2 = sum0, sum3 = sum0;
+    for (int index = 0; index < hiddenSize; index += 4 * vectorValues) {
+        sum0 = addTo(sum0, index);
+        sum1 = addTo(sum1, index + vectorValues);
+        sum2 = addTo(sum2, index + 2 * vectorValues);
+        sum3 = addTo(sum3, index + 3 * vectorValues);
+    }
+    const Vector sum = add32(add32(sum0, sum1), add32(sum2, sum3));
+    alignas(32) std::int32_t lanes[outputLanes];
+    std::memcpy(lanes, &sum, sizeof(lanes));
+    std::int64_t total = 0;
+    for (const std::int32_t lane : lanes) total += lane;
+    return total;
+}
 
+// Output layer: the sums of both accumulators, then the quantisation is taken out.
 std::int32_t output(const std::int16_t* sideToMove, const std::int16_t* otherSide, int bucket) {
     const std::int16_t* outputWeights = net.outputWeights[bucket];
-    std::int64_t total = 0;
-    auto addHalf = [&total](const std::int16_t* accumulator, const std::int16_t* weights) {
-        for (int chunk = 0; chunk < hiddenSize; chunk += outputChunk) {
-            Vector sum = zeroVector();
-            for (int index = chunk; index < chunk + outputChunk; index += vectorValues) {
-                const Vector value = clipped(loadVector(accumulator + index));
-                // value * weight fits in 16 bits (loadNet checks |weight| <= 127);
-                // madd multiplies by value once more and adds pairs into 32 bits.
-                sum = add32(sum, multiplyAddPairs(multiply16(value, loadVector(weights + index)), value));
-            }
-            alignas(32) std::int32_t lanes[sizeof(Vector) / sizeof(std::int32_t)];
-            std::memcpy(lanes, &sum, sizeof(lanes));
-            for (const std::int32_t lane : lanes) total += lane;
-        }
-    };
-    addHalf(sideToMove, outputWeights);
-    addHalf(otherSide, outputWeights + hiddenSize);
+    std::int64_t total = outputHalf(sideToMove, outputWeights);
+    total += outputHalf(otherSide, outputWeights + hiddenSize);
     total /= qa;
     total += net.outputBias[bucket];
     total *= evalScale;
