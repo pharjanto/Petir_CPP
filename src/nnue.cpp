@@ -18,7 +18,21 @@ extern const unsigned char embeddedNet[];
 extern const std::size_t embeddedNetSize;
 
 namespace {
-constexpr int inputCount = 768;
+// Input layout, set by CMake to match the net (petir-train's inputs argument).
+// Mirrored: each side's view is flipped left to right when that side's own king
+// stands on files e-h, so the net always sees it on a-d. King zones: one set of
+// 768 inputs per zone of that king, picked by kingZones below.
+#ifndef PETIR_NNUE_MIRRORED
+#define PETIR_NNUE_MIRRORED 0
+#endif
+#ifndef PETIR_NNUE_KING_BUCKETS
+#define PETIR_NNUE_KING_BUCKETS 1
+#endif
+constexpr bool mirroredInputs = PETIR_NNUE_MIRRORED != 0;
+constexpr int kingBuckets = PETIR_NNUE_KING_BUCKETS;
+static_assert(kingBuckets == 1 || (kingBuckets == 4 && mirroredInputs));
+constexpr int inputsPerBucket = 768;
+constexpr int inputCount = inputsPerBucket * kingBuckets;
 #ifndef PETIR_NNUE_HIDDEN
 #define PETIR_NNUE_HIDDEN 256
 #endif
@@ -46,6 +60,25 @@ constexpr std::size_t firstLayerBytes = sizeof(std::int16_t) * (inputCount * hid
 constexpr std::size_t bucketBytes = sizeof(std::int16_t) * (2 * hiddenSize + 1);
 Net net;
 
+// How a side sees the board: 2 * king zone + 1 when flipped left to right. All
+// inputs of that side depend on it, so sums can only be updated from sums with
+// the same view. Always 0 for plain inputs.
+using View = std::uint8_t;
+constexpr int viewCount = mirroredInputs ? 2 * kingBuckets : 1;
+
+// The zone of a side's own king after mirroring, seen from that side: files
+// a-d, rank 1 first. The same table is in tools/nnue/train and netcheck.
+constexpr std::uint8_t kingZones[32] = {
+    0, 0, 0, 1,
+    2, 2, 2, 2,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+    3, 3, 3, 3,
+};
+
 // First-layer sums from both sides' views, and the board they were built for.
 struct alignas(64) Accumulators {
     std::int16_t white[hiddenSize];
@@ -63,15 +96,50 @@ struct alignas(64) Accumulators {
 constexpr int plySlots = 64;               // plies 0..63; deeper plies share slot 63
 constexpr int outsideSearchSlot = plySlots;
 Accumulators slots[plySlots + 1];
+struct Views {
+    View white;
+    View black;
+};
+Views slotViews[plySlots + 1];  // the views each slot was built in
 int lastWritten = outsideSearchSlot;
 
-// The input of a piece (+1..+6 White, -1..-6 Black, as in tdata::board) on a
-// square, seen from White's and from Black's side.
-int whiteInput(int piece, int square) {
-    return piece > 0 ? 64 * (piece - 1) + square : otherSideOffset + 64 * (-piece - 1) + square;
+// The last sums built for each side and view, with the board they were built
+// for: the starting point when no slot has the view, as after a king move over
+// the middle or into another zone.
+struct alignas(64) ViewSums {
+    std::int16_t values[hiddenSize];
+    std::int8_t board[64];
+};
+ViewSums viewSums[2][viewCount];  // White's, Black's
+// When the nearest slot with both views is further than this many squares from
+// the board, each side looks for its own nearest sums, the view's last included.
+constexpr int nearbySquares = 4;
+
+// The view of a side whose king is on this board. Search can reach positions
+// where a king has been captured; its bitboard then still holds the last
+// square, which gives a view as good as any. An empty bitboard counts as a1.
+template<bool white>
+View viewFor(std::uint64_t kingBoard) {
+    if constexpr (!mirroredInputs) return 0;
+    const int square = (std::countr_zero(kingBoard) & 63) ^ (white ? 0 : 56);
+    const bool flipped = (square & 7) > 3;
+    if constexpr (kingBuckets == 1) return flipped;
+    const int seen = flipped ? square ^ 7 : square;
+    return static_cast<View>(2 * kingZones[(seen >> 3) * 4 + (seen & 7)] + flipped);
 }
-int blackInput(int piece, int square) {
-    return piece < 0 ? 64 * (-piece - 1) + (square ^ 56) : otherSideOffset + 64 * (piece - 1) + (square ^ 56);
+
+// The input of a piece (+1..+6 White, -1..-6 Black, as in tdata::board) on a
+// square, seen from White's or from Black's side.
+template<bool white>
+int inputFor(int piece, int square, View view) {
+    const int ownPiece = white ? piece : -piece;
+    int seen = white ? square : square ^ 56;
+    int first = 0;
+    if constexpr (mirroredInputs) {
+        seen ^= view & 1 ? 7 : 0;
+        first = (view >> 1) * inputsPerBucket;
+    }
+    return first + (ownPiece > 0 ? 64 * (ownPiece - 1) : otherSideOffset + 64 * (-ownPiece - 1)) + seen;
 }
 
 #if defined(__AVX2__)
@@ -140,25 +208,69 @@ std::uint64_t changedSquares(const std::int8_t* board, const std::int8_t* otherB
     return ~sameSquares;
 }
 
-// Sets target to the accumulators of board, starting from base (target may be
-// base); changed = changedSquares(board, base.board).
-void updateFrom(const Accumulators& base, Accumulators& target, const std::int8_t* board, std::uint64_t changed) {
+// One side's sums for board in the given view, starting from base's sums of the
+// same view (target may be base); changed = changedSquares(board, baseBoard).
+template<bool white>
+void updateSums(const std::int16_t* base, const std::int8_t* baseBoard, std::int16_t* target, const std::int8_t* board, std::uint64_t changed, View view) {
+    int removed[64], added[64];
+    int removedCount = 0, addedCount = 0;
+    for (; changed; changed &= changed - 1) {
+        const int square = std::countr_zero(changed);
+        if (const int piece = baseBoard[square]) removed[removedCount++] = inputFor<white>(piece, square, view);
+        if (const int piece = board[square]) added[addedCount++] = inputFor<white>(piece, square, view);
+    }
+    applyRows(base, target, removed, removedCount, added, addedCount);
+}
+
+// Both sides at once, when base has both views: sets target to the sums of board
+// (target may be base).
+void updateBoth(const Accumulators& base, Accumulators& target, const std::int8_t* board, std::uint64_t changed, Views views) {
     int whiteRemoved[64], whiteAdded[64], blackRemoved[64], blackAdded[64];
     int removedCount = 0, addedCount = 0;
     for (; changed; changed &= changed - 1) {
         const int square = std::countr_zero(changed);
         if (const int piece = base.board[square]) {
-            whiteRemoved[removedCount] = whiteInput(piece, square);
-            blackRemoved[removedCount++] = blackInput(piece, square);
+            whiteRemoved[removedCount] = inputFor<true>(piece, square, views.white);
+            blackRemoved[removedCount++] = inputFor<false>(piece, square, views.black);
         }
         if (const int piece = board[square]) {
-            whiteAdded[addedCount] = whiteInput(piece, square);
-            blackAdded[addedCount++] = blackInput(piece, square);
+            whiteAdded[addedCount] = inputFor<true>(piece, square, views.white);
+            blackAdded[addedCount++] = inputFor<false>(piece, square, views.black);
         }
     }
     applyRows(base.white, target.white, whiteRemoved, removedCount, whiteAdded, addedCount);
     applyRows(base.black, target.black, blackRemoved, removedCount, blackAdded, addedCount);
     std::memcpy(target.board, board, sizeof(target.board));
+}
+
+// Brings the view's last sums up to date with board and copies them to target.
+template<bool white>
+void updateFromView(std::int16_t* target, const std::int8_t* board, std::uint64_t changed, View view) {
+    ViewSums& last = viewSums[white ? 0 : 1][view];
+    updateSums<white>(last.values, last.board, last.values, board, changed, view);
+    std::memcpy(last.board, board, sizeof(last.board));
+    std::memcpy(target, last.values, sizeof(last.values));
+}
+
+// One side of slot target for board, from the nearest of the candidate slots that
+// have the view, or from the view's last sums. The slot's board is not touched.
+template<bool white>
+void updateSide(int target, const int* candidates, int candidateCount, const std::int8_t* board, View view) {
+    ViewSums& last = viewSums[white ? 0 : 1][view];
+    int base = -1;
+    std::uint64_t changed = changedSquares(board, last.board);
+    for (int index = 0; index < candidateCount; ++index) {
+        const Views views = slotViews[candidates[index]];
+        if ((white ? views.white : views.black) != view) continue;
+        const std::uint64_t candidateChanged = changedSquares(board, slots[candidates[index]].board);
+        if (std::popcount(candidateChanged) <= std::popcount(changed)) {
+            base = candidates[index];
+            changed = candidateChanged;
+        }
+    }
+    std::int16_t* sums = white ? slots[target].white : slots[target].black;
+    if (base < 0) updateFromView<white>(sums, board, changed, view);
+    else if (changed || base != target) updateSums<white>(white ? slots[base].white : slots[base].black, slots[base].board, sums, board, changed, view);
 }
 
 // Output layer: sum of clip(x)^2 * weight over both accumulators, then the
@@ -261,8 +373,28 @@ bool loadNet(const unsigned char* data, std::size_t size, std::string& error) {
         error = "output weights outside -127..127";
         return false;
     }
+    // The file does not say which inputs the net was trained with. Weights that
+    // training never touches decay to 0 or +-1, and a mirrored net never sees its
+    // own king on files e-h; a plain net has weights in the hundreds there.
+    int ownKingWeight = 0;
+    for (int bucket = 0; bucket < kingBuckets; ++bucket) {
+        for (int square = 0; square < 64; ++square) {
+            if ((square & 7) > 3) ownKingWeight = std::max(ownKingWeight, largest(candidate->featureWeights[bucket * inputsPerBucket + 64 * 5 + square], hiddenSize));
+        }
+    }
+    if ((ownKingWeight <= 16) != mirroredInputs) {
+        error = mirroredInputs ? "net has plain inputs, this build needs a mirrored net" : "net has mirrored inputs, this build needs a plain net";
+        return false;
+    }
     net = *candidate;
     for (Accumulators& slot : slots) clearAccumulators(slot);
+    std::fill(std::begin(slotViews), std::end(slotViews), Views{});
+    for (auto& side : viewSums) {
+        for (ViewSums& last : side) {
+            std::memcpy(last.values, net.featureBias, sizeof(last.values));
+            std::memset(last.board, 0, sizeof(last.board));
+        }
+    }
     lastWritten = outsideSearchSlot;
     return true;
 }
@@ -279,40 +411,54 @@ bool loadNetFile(const std::string& path, std::string& error) {
 
 std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMove, std::int32_t ply) {
     const std::int8_t* board = position.board.values;
+    const Views views{viewFor<true>(position.whiteKingBoard), viewFor<false>(position.blackKingBoard)};
     const int target = ply < 0 ? outsideSearchSlot : std::min(ply, plySlots - 1);
     // Candidates in order of preference on a tie: the target itself, the
     // parent, the grandparent, the last slot written.
     int candidates[4] = {target, target - 1, target - 2, lastWritten};
     int candidateCount = target == outsideSearchSlot ? 1 : std::min(target, 2) + 1;
     if (lastWritten != target) candidates[candidateCount++] = lastWritten;
-    int base = target;
-    std::uint64_t changed = changedSquares(board, slots[target].board);
-    for (int index = 1; index < candidateCount && changed; ++index) {
+    // The nearest one that has both views (-1: none, only with mirrored inputs).
+    auto hasViews = [&views](int slot) {
+        return !mirroredInputs || (slotViews[slot].white == views.white && slotViews[slot].black == views.black);
+    };
+    int base = -1;
+    std::uint64_t changed = ~UINT64_C(0);
+    for (int index = 0; index < candidateCount && changed; ++index) {
+        if (!hasViews(candidates[index])) continue;
         const std::uint64_t candidateChanged = changedSquares(board, slots[candidates[index]].board);
-        if (std::popcount(candidateChanged) < std::popcount(changed)) {
+        if (base < 0 || std::popcount(candidateChanged) < std::popcount(changed)) {
             base = candidates[index];
             changed = candidateChanged;
         }
     }
-    int result = base;
-    if (changed || base != target) {
-        updateFrom(slots[base], slots[target], board, changed);
-        result = target;
+    Accumulators& result = slots[target];
+    if (!mirroredInputs || (base >= 0 && std::popcount(changed) <= nearbySquares)) {
+        if (changed || base != target) updateBoth(slots[base], result, board, changed, views);
+    } else {
+        updateSide<true>(target, candidates, candidateCount, board, views.white);
+        updateSide<false>(target, candidates, candidateCount, board, views.black);
+        std::memcpy(result.board, board, sizeof(result.board));
     }
-    lastWritten = result;
+    slotViews[target] = views;
+    lastWritten = target;
 #ifdef PETIR_NNUE_VERIFY
-    if (outputFor(slots[result], sideToMove) != evaluateFromScratch(position, sideToMove)) {
+    if (outputFor(result, sideToMove) != evaluateFromScratch(position, sideToMove)) {
         std::cerr << "NNUE accumulators differ from a fresh build\n";
         std::abort();
     }
 #endif
-    return outputFor(slots[result], sideToMove);
+    return outputFor(result, sideToMove);
 }
 
 std::int32_t evaluateFromScratch(const petir_header::tdata& position, std::int32_t sideToMove) {
     auto fresh = std::make_unique<Accumulators>();
     clearAccumulators(*fresh);
-    updateFrom(*fresh, *fresh, position.board.values, changedSquares(position.board.values, fresh->board));
+    const std::int8_t* board = position.board.values;
+    const std::uint64_t changed = changedSquares(board, fresh->board);
+    updateSums<true>(fresh->white, fresh->board, fresh->white, board, changed, viewFor<true>(position.whiteKingBoard));
+    updateSums<false>(fresh->black, fresh->board, fresh->black, board, changed, viewFor<false>(position.blackKingBoard));
+    std::memcpy(fresh->board, board, sizeof(fresh->board));
     return outputFor(*fresh, sideToMove);
 }
 }

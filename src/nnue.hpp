@@ -16,6 +16,11 @@ namespace petir_header { struct tdata; }
 // 0..383) and the other side's pieces after them (384..767). The two
 // H-value accumulators (first layer sums) go to the output layer with the
 // side to move's half first.
+//
+// With PETIR_NNUE_MIRRORED each side's view is also flipped left to right when
+// that side's own king stands on files e-h. PETIR_NNUE_KING_BUCKETS 4 adds a
+// set of 768 inputs per zone of that king. Both must match the net; loadNet
+// refuses a net of the other kind.
 namespace petir_nnue {
 // When false, evaluation uses the hand-written terms (the selftest checks those).
 extern bool enabled;
