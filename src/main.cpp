@@ -2,6 +2,7 @@
 #include "datagen.hpp"
 #include "order_stats.hpp"
 #include "hash_stats.hpp"
+#include "syzygy.hpp"
 #ifdef PETIR_NNUE
 #include "nnue.hpp"
 #endif
@@ -46,6 +47,18 @@ class Console {
     std::condition_variable holdCondition;
     petir::TimeBudget ponderBudget;
     int moveOverheadMs=15;
+    // The endgame tables' result for the root being searched, when they know it.
+    // Written only while no search runs.
+    bool rootInTables=false;
+    int rootTableScore=0;
+    // The search scores a root the tables know with the evaluation, to choose
+    // among equally good moves. Report the known result, but keep a found mate.
+    int reportedScore(int score) const {
+        if(!rootInTables)return score;
+        const bool agreeingMate=std::abs(score)>=kingValue-100 && (rootTableScore>=decisiveScore?score>0:rootTableScore<=-decisiveScore && score<0);
+        return agreeingMate?score:rootTableScore;
+    }
+    static std::string tableHitsText() {return petir_syzygy::maxPieces?" tbhits "+std::to_string(petir_syzygy::hits):"";}
     // winboardEngineMs is the engine's own clock: the search only runs for the
     // engine's side, and WinBoard's "time" command always gives that clock.
     std::int64_t winboardEngineMs=0,winboardBaseMs=0,winboardIncrementMs=0,winboardMoveMs=0;
@@ -88,6 +101,14 @@ class Console {
             if(!canCaptureEnPassant)keyPosition.enPassantFile=noEnPassant;
         }
         return petir_hashing_header::computeHashKey(keyPosition,side);
+    }
+    // Whether a position occurred twice since the last capture or pawn move.
+    bool repeatedSinceZeroing() const {
+        std::vector<std::uint64_t> keys{repetitionKey(position,sideToMove)};
+        int plies=position.fiftyMoveCounter;
+        for(auto entry=history.rbegin();entry!=history.rend() && plies>0;++entry,--plies)keys.push_back(repetitionKey(entry->first,entry->second));
+        std::sort(keys.begin(),keys.end());
+        return std::adjacent_find(keys.begin(),keys.end())!=keys.end();
     }
     bool reportResult(const std::vector<int>& legalMoveList) {
         std::string result;
@@ -132,10 +153,10 @@ class Console {
             // depth 0 and the legal move being returned. Do not reuse old search data.
             const auto pv=isCompleted?petir_uiterative::completedPv:petir::moveText(bestMove,rootPosition,rootSide);
             const auto depthText=std::to_string(isCompleted?petir_uiterative::completedDepth:0);
-            const auto score=isCompleted?petir_uiterative::completedScore:petir_ueval::evaluate(rootPosition,rootSide,-20500,20500);
+            const auto score=reportedScore(isCompleted?petir_uiterative::completedScore:petir_ueval::evaluate(rootPosition,rootSide,-20500,20500));
             const auto elapsed=petir::searchTime.elapsedMs();
             const auto nodesText=std::to_string(wasSearched?nodeCount:0);
-            if(mode==Mode::UCI)emit("info depth "+depthText+" score "+(isCompleted?uciScore(score):"cp "+std::to_string(score))+" time "+std::to_string(elapsed)+" nodes "+nodesText+" pv "+pv);
+            if(mode==Mode::UCI)emit("info depth "+depthText+" score "+(isCompleted?uciScore(score):"cp "+std::to_string(score))+" time "+std::to_string(elapsed)+" nodes "+nodesText+tableHitsText()+" pv "+pv);
             else emit(depthText+" "+std::to_string(score)+" "+std::to_string(elapsed/10)+" "+nodesText+" "+pv);
         }
         if(mode==Mode::UCI) {
@@ -166,6 +187,20 @@ class Console {
         auto legalMoveList=petir::legalMoves(rootPosition,rootSide);
         if(controls.restrictRootMoves)legalMoveList=controls.rootMoves;
         if(mode==Mode::WinBoard && !infinite && reportResult(legalMoveList))return;
+        // Few enough pieces at the root: search only the moves the endgame tables
+        // approve. "go mate" asks for a mate instead, which they don't know.
+        auto rootControls=controls;
+        petir_syzygy::RootResult tables;
+        rootInTables=!controls.mate && petir_syzygy::probeRoot(rootPosition,rootSide,repeatedSinceZeroing(),legalMoveList,controls.restrictRootMoves,tables);
+        if(rootInTables) {
+            rootTableScore=tables.score;
+            if(tables.moves.size()<legalMoveList.size() || tables.playAtOnce) {
+                legalMoveList=rootControls.rootMoves=tables.moves;
+                rootControls.restrictRootMoves=true;
+            }
+            // A single good move needs only enough search for a line to show.
+            if(tables.moves.size()==1 && limits.timed && !ponder && !infinite)requestedDepth=std::min(requestedDepth,8);
+        }
         publishResult=true;
         const int fallback=fallbackMove(rootPosition,rootSide,legalMoveList);
         if(!ponder && !infinite && (budget.emergency || petir::searchTime.expired(true))) {
@@ -173,20 +208,29 @@ class Console {
             publishMove(rootPosition,rootSide,fallback,false);return;
         }
         petir::prepareSearch(rootSide,limits.timed,INT32_MAX);
-        petir::searchLimits=controls;
+        petir::searchLimits=rootControls;
+        // Looking positions up below a root the tables know would make every good
+        // move look the same. Without DTZ a won root still needs it to progress.
+        petir_syzygy::searchProbes=petir_syzygy::maxPieces>0 && !controls.mate
+            && (!rootInTables || (!tables.usedDtz && rootTableScore>drawScore));
+        petir_syzygy::hits=rootInTables?1:0;
         petir::searchTime.start(ponder || infinite?petir::TimeBudget{}:budget,receivedAt);
         pondering=ponder;holdResult=ponder || infinite;ponderBudget=budget;
         useWinboard=true;
         pas::output=[this](const pas::String& text) {
             if(!postThinking || petir::searchShouldStop(true))return;
-            if(mode==Mode::WinBoard) {emit(text.text);return;}
+            if(mode==Mode::WinBoard && !rootInTables) {emit(text.text);return;}
             std::istringstream stream(text.text);int depth=0,score=0,centiseconds=0;std::int64_t nodes=0;std::string pv;
-            if(stream>>depth>>score>>centiseconds>>nodes) {std::getline(stream,pv);emit("info depth "+std::to_string(depth)+" score "+uciScore(score)+" time "+std::to_string(centiseconds*10)+" nodes "+std::to_string(nodes)+" pv"+pv);}
+            if(stream>>depth>>score>>centiseconds>>nodes) {
+                std::getline(stream,pv);score=reportedScore(score);
+                if(mode==Mode::WinBoard)emit(std::to_string(depth)+" "+std::to_string(score)+" "+std::to_string(centiseconds)+" "+std::to_string(nodes)+pv);
+                else emit("info depth "+std::to_string(depth)+" score "+uciScore(score)+" time "+std::to_string(centiseconds*10)+" nodes "+std::to_string(nodes)+tableHitsText()+" pv"+pv);
+            }
         };
-        worker=std::thread([this,rootPosition,rootSide,legalMoveList,fallback,requestedDepth,ponder,infinite,analysis]() mutable {
+        worker=std::thread([this,rootPosition,rootSide,legalMoveList,fallback,requestedDepth,ponder,infinite,analysis,playAtOnce=tables.playAtOnce]() mutable {
             int bestMove=fallback;bool wasSearched=false,fromBook=false;
             try {
-                if(!legalMoveList.empty() && !petir::searchShouldStop(true)) {
+                if(!legalMoveList.empty() && !playAtOnce && !petir::searchShouldStop(true)) {
                     int bookMove=0;
                     if(useBook && !analysis && !ponder && !infinite && !petir::searchLimits.restrictRootMoves && petir::searchLimits.nodes<0 && !petir::searchLimits.mate)bookMove=petir_opening_book::findBookMove(rootPosition,rootSide);
                     if(bookMove) {bestMove=bookMove;fromBook=true;}
@@ -292,11 +336,21 @@ class Console {
         else if(name=="UCI_AnalyseMode")uciAnalyzeMode=value=="true";
         else if(name=="Contempt")drawScore=std::clamp(std::stoi(value),-1000,1000);
         else if(name=="MTDf")useMtdf=value=="true";
+        else if(name=="SyzygyPath")openTables(value);
         else if(name=="Move Overhead")moveOverheadMs=std::clamp(std::stoi(value),0,5000);
+    }
+    // Takes effect at the next search. Scores from other tables, or from none,
+    // may not stay in the hash table.
+    void openTables(const std::string& path) {
+        const bool opened=petir_syzygy::open(path);
+        petir_hashing_header::clearHashTable();
+        const std::string note=!opened?"no Syzygy tables found in "+path
+            :petir_syzygy::maxPieces?"Syzygy tables for up to "+std::to_string(petir_syzygy::maxPieces)+" pieces":"Syzygy tables off";
+        emit((mode==Mode::UCI?"info string ":"# ")+note);
     }
     void winboardCommand(const std::string& line,const std::vector<std::string>& tokens,std::int64_t receivedAt) {
         const auto& command=tokens[0];
-        if(command=="protover") {emit(std::string("feature myname=\"")+engineName+"\" setboard=1 usermove=1 san=0 ping=1 colors=0 time=1 sigint=0 sigterm=0 reuse=1 analyze=1 option=\"Move Overhead -spin 15 0 5000\" done=1");return;}
+        if(command=="protover") {emit(std::string("feature myname=\"")+engineName+"\" setboard=1 usermove=1 san=0 ping=1 colors=0 time=1 sigint=0 sigterm=0 reuse=1 analyze=1 option=\"Move Overhead -spin 15 0 5000\" option=\"SyzygyPath -path \" done=1");return;}
         if(command=="ping" && tokens.size()>1) {emit("pong "+tokens[1]);return;}
         if(command=="?") {if(!analyzeMode)finish(true);return;}
         if(command=="analyze") {finish();forceMode=true;analyzeMode=true;beginSearch(49,petir::ClockLimits{},receivedAt,false,true);return;}
@@ -321,6 +375,8 @@ class Console {
             const auto setting=joinWords(tokens,1,tokens.size());const auto equalsPosition=setting.find('=');
             if(equalsPosition!=std::string::npos && setting.substr(0,equalsPosition)=="Move Overhead") {
                 finish();moveOverheadMs=std::clamp(std::stoi(setting.substr(equalsPosition+1)),0,5000);
+            } else if(equalsPosition!=std::string::npos && setting.substr(0,equalsPosition)=="SyzygyPath") {
+                finish();openTables(setting.substr(equalsPosition+1));
             }
             return;
         }
@@ -373,7 +429,7 @@ public:
                 const auto& command=tokens[0];
                 if(command=="quit") {finish();break;}
                 if(command=="xboard") {finish();mode=Mode::WinBoard;continue;}
-                if(command=="uci") {finish();mode=Mode::UCI;emit(std::string("id name ")+engineName);emit("id author Peter A Harjanto");emit("option name Hash type spin default 64 min 1 max 1024");emit("option name UCI_AnalyseMode type check default false");emit("option name Contempt type spin default 0 min -1000 max 1000");emit("option name MTDf type check default false");emit("option name Move Overhead type spin default 15 min 0 max 5000");emit("option name Clear Hash type button");emit("uciok");}
+                if(command=="uci") {finish();mode=Mode::UCI;emit(std::string("id name ")+engineName);emit("id author Peter A Harjanto");emit("option name Hash type spin default 64 min 1 max 1024");emit("option name UCI_AnalyseMode type check default false");emit("option name Contempt type spin default 0 min -1000 max 1000");emit("option name MTDf type check default false");emit("option name Move Overhead type spin default 15 min 0 max 5000");emit("option name SyzygyPath type string default <empty>");emit("option name Clear Hash type button");emit("uciok");}
                 else if(mode==Mode::WinBoard)winboardCommand(line,tokens,receivedAt);
                 else if(command=="isready")emit("readyok");
                 else if(command=="setoption")setOption(tokens);
@@ -402,7 +458,7 @@ int main(int argc,char** argv) {
         if(!std::filesystem::exists(booksPath))booksPath="books";
         for(int index=1;index+1<argc;++index)if(std::string(argv[index])=="--book-dir")booksPath=argv[index+1];
         petir::initialize(booksPath);
-        if(argc>1 && std::string(argv[1])=="--selftest")return petir::selfTest();
+        if(argc>1 && std::string(argv[1])=="--selftest")return petir::selfTest(argc>2 && argv[2][0]!='-'?argv[2]:"");
         if(petir_datagen::isDatagenCommand(argc,argv))return petir_datagen::run(argc,argv);
         if(argc>1 && std::string(argv[1])=="--perft") {
             int depth=argc>2?std::stoi(argv[2]):4,sideToMove=1;
@@ -428,7 +484,7 @@ int main(int argc,char** argv) {
         }
 #endif
         if(argc>2 && std::string(argv[1])=="--learn-pgn") {petir_opening_book::learnFromPgn(argv[2]);return 0;}
-        if(argc>1 && std::string(argv[1])=="--help") {std::cout<<"Petir C++20 64-bit engine. Default: UCI; send xboard for WinBoard.\n--selftest | --perft DEPTH [FEN] | --eval [FEN] | --learn-pgn FILE\n--book-dir DIRECTORY selects the legacy white.book and black.book files.\n";return 0;}
+        if(argc>1 && std::string(argv[1])=="--help") {std::cout<<"Petir C++20 64-bit engine. Default: UCI; send xboard for WinBoard.\n--selftest [SYZYGY DIRECTORY] | --perft DEPTH [FEN] | --eval [FEN] | --learn-pgn FILE\n--book-dir DIRECTORY selects the legacy white.book and black.book files.\n";return 0;}
         Console{}.run();
     } catch(const std::exception& error) {std::cerr<<error.what()<<'\n';return 1;}
 }

@@ -2,13 +2,14 @@
 #include "kpk.hpp"
 #include "hash_stats.hpp"
 #include "search_history.hpp"
+#include "syzygy.hpp"
 #include <algorithm>
 #include <sstream>
 #ifdef PETIR_NNUE
 #include "nnue.hpp"
 #endif
 namespace petir {
-int selfTest() {
+int selfTest(const std::string& tablesPath) {
 #ifdef PETIR_NNUE
     petir_nnue::enabled=false; // the fixtures below check the hand-written evaluation
 #endif
@@ -1291,6 +1292,42 @@ int selfTest() {
     }
     int weight=0;
     check(petir_opening_book::probeBook(2+petir_opening_book::bookTableSize,1,weight) && weight==4,"packed book learning and collision probing");
+    // Table wins are stored by their distance from the node, other scores as they are.
+    newGame();
+    for(int score:{tableWinScore-9,-tableWinScore+9,250,-250,kingValue-9,-kingValue+9}) {
+        petir_hashing_header::clearHashTable();
+        petir_hashing::storeHash(gamePosition.hashKey,1,48,0,score,exactBound,0,6);
+        int alpha=-20500,beta=20500,found=0,move=0,bound=0,depth=0;bool avoidNull=false;
+        const int shift=std::abs(score)<=tableWinScore && std::abs(score)>=decisiveScore?(score>0?4:-4):0;
+        check(petir_hashing::probeHash(gamePosition.hashKey,alpha,beta,8,1,found,move,avoidNull,0
+            PETIR_HASH_STAT(, nullptr),2) && found==score+shift,"hash probe returns table wins relative to the ply");
+        check(petir_hashing::readHashEntry(gamePosition.hashKey,1,0,found,bound,depth,2) && found==score+shift,"hash read returns table wins relative to the ply");
+    }
+    petir_hashing_header::clearHashTable();
+    check(petir_syzygy::maxPieces==0 && !petir_syzygy::mayKnow(fromFen("8/8/8/4K3/2k5/R7/8/8 w - - 0 1",sideToMove)),"no table lookups without tables");
+    if(!tablesPath.empty()) {
+        check(petir_syzygy::open(tablesPath) && petir_syzygy::maxPieces>=5,"Syzygy tables open");
+        petir_syzygy::searchProbes=true;
+        struct Known {const char* fen;int score;};
+        // Rook v bishop, rook against king from both sides, and a stalemate.
+        for(const auto& known:{Known{"8/8/2b5/4K3/2k5/R7/8/8 w - - 0 1",drawScore},Known{"8/8/8/4K3/2k5/R7/8/8 w - - 0 1",tableWinScore-3},
+            Known{"8/8/8/4K3/2k5/R7/8/8 b - - 0 1",-tableWinScore+3},Known{"k7/2Q5/2K5/8/8/8/8/8 b - - 0 1",drawScore}}) {
+            auto position=fromFen(known.fen,sideToMove);int score=12345;
+            check(petir_syzygy::mayKnow(position) && petir_syzygy::probeScore(position,sideToMove,3,score) && score==known.score,"table score in the search");
+        }
+        auto mated=fromFen("k6R/8/1K6/8/8/8/8/8 b - - 0 1",sideToMove);int score=0;
+        check(!petir_syzygy::probeScore(mated,sideToMove,3,score),"checkmate is left to the search");
+        check(!petir_syzygy::mayKnow(fromFen("8/8/8/4K3/2k5/R7/8/8 w - - 1 1",sideToMove)),"no lookup in the search with a running fifty-move counter");
+        check(!petir_syzygy::mayKnow(fromFen("4k3/8/8/8/8/8/8/4K2R w K - 0 1",sideToMove)),"no lookup with castling rights");
+        petir_syzygy::RootResult root;
+        auto rookEnding=fromFen("8/8/2b5/4K3/2k5/R7/8/8 w - - 0 1",sideToMove);
+        check(petir_syzygy::probeRoot(rookEnding,sideToMove,false,legalMoves(rookEnding,sideToMove),false,root) && root.usedDtz && root.score==drawScore && !root.playAtOnce,"rook against bishop is a draw at the root");
+        // Only the promotion to a rook wins; a queen gives stalemate.
+        auto underpromotion=fromFen("8/6P1/7k/8/7K/8/8/8 w - - 0 1",sideToMove);
+        check(petir_syzygy::probeRoot(underpromotion,sideToMove,false,legalMoves(underpromotion,sideToMove),false,root) && root.playAtOnce && root.score==tableWinScore && moveText(root.moves.at(0),underpromotion,sideToMove)=="g7g8r","a winning rook promotion is played from the tables");
+        check(petir_syzygy::probeRoot(underpromotion,sideToMove,false,legalMoves(underpromotion,sideToMove),true,root) && !root.playAtOnce && root.score==drawScore,"searchmoves keeps the tables inside its list");
+        check(petir_syzygy::open("") && petir_syzygy::maxPieces==0 && !petir_syzygy::searchProbes,"an empty path closes the tables");
+    }
     std::cout<<checks<<" checks, "<<failures<<" failures\n";
     return failures?1:0;
 }

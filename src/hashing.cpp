@@ -3,7 +3,21 @@
 #include "hash_stats.hpp"
 #include "hash_counter.hpp"
 #include "hash_update.hpp"
+#include <algorithm>
 namespace petir_hashing {
+// Table wins and losses count the plies from the root; the hash table keeps the
+// plies from the node, so an entry stays right at another ply and in later
+// searches. Other scores (mates too, as before) are stored unchanged.
+static bool isTableWin(std::int32_t score) {
+    return (score >= petir_header::decisiveScore) && (score <= petir_header::tableWinScore);
+}
+static std::int32_t scoreToHash(std::int32_t score, std::int32_t ply) {
+    return isTableWin(score) ? std::min(score + ply, petir_header::tableWinScore)
+        : isTableWin(-score) ? std::max(score - ply, -petir_header::tableWinScore) : score;
+}
+static std::int32_t scoreFromHash(std::int32_t score, std::int32_t ply) {
+    return isTableWin(score) ? score - ply : isTableWin(-score) ? score + ply : score;
+}
 static void storeEntry(petir_hashing_header::thashrecord& entry, std::uint64_t key, std::int32_t depth, std::int32_t move, std::int32_t score, std::int32_t boundType, std::uint8_t fiftyMoveCounter, int slot) {
     PETIR_HASH_STAT(petir_hash_stats::recordStore(entry,key,depth,boundType,fiftyMoveCounter,slot);)
 #ifdef PETIR_PRESERVE_EXACT
@@ -27,8 +41,9 @@ static void storeEntry(petir_hashing_header::thashrecord& entry, std::uint64_t k
 // A current first entry pushed out by another position moves to the second.
 // A first entry from the previous search that is deeper than the new result
 // stays, and the new result goes to the second; older entries give way.
-void storeHash(std::uint64_t key, std::int32_t sideToMove, std::int32_t depth, std::int32_t move, std::int32_t score, std::int32_t boundType, std::uint8_t fiftyMoveCounter) {
+void storeHash(std::uint64_t key, std::int32_t sideToMove, std::int32_t depth, std::int32_t move, std::int32_t score, std::int32_t boundType, std::uint8_t fiftyMoveCounter, std::int32_t ply) {
     PETIR_HASH_STAT(++petir_hash_stats::counters.storeCalls;)
+    score = scoreToHash(score, ply);
     if ((sideToMove == petir_header::blackSide)) {
         key = (~key);
     }
@@ -48,7 +63,7 @@ void storeHash(std::uint64_t key, std::int32_t sideToMove, std::int32_t depth, s
 
 // hashing.pas:52
 bool probeHash(std::uint64_t key, std::int32_t& alpha, std::int32_t& beta, std::int32_t depth, std::int32_t sideToMove, std::int32_t& score, std::int32_t& move, bool& avoidNullMove, std::uint8_t fiftyMoveCounter
-    PETIR_HASH_STAT(, petir_hash_stats::Probe* diagnostic)) {
+    PETIR_HASH_STAT(, petir_hash_stats::Probe* diagnostic), std::int32_t ply) {
     PETIR_HASH_STAT(if (diagnostic) *diagnostic = {};)
     bool result{};
     petir_hashing_header::thashrecord* entry{};
@@ -67,18 +82,19 @@ bool probeHash(std::uint64_t key, std::int32_t& alpha, std::int32_t& beta, std::
             // Null-move restrictions still require exact counter agreement.
             if (counterCompatible(*entry, fiftyMoveCounter) && ((*entry).depth >= pas::shiftRight(depth, 1))) {
                 boundType = (*entry).boundType;
+                const std::int32_t entryScore = scoreFromHash((*entry).score, ply);
                 if (((boundType == petir_header::exactBound))) {
-                    score = (*entry).score;
+                    score = entryScore;
                     result = true;
                     return result;
                 }
                 else if (((boundType == petir_header::upperBound))) {
-                    if (((*entry).score <= alpha)) {
-                        score = (*entry).score;
+                    if ((entryScore <= alpha)) {
+                        score = entryScore;
                         result = true;
                         return result;
                     } else {
-                        if (((*entry).score >= beta)) {
+                        if ((entryScore >= beta)) {
                             if (entry->fiftyMoveCounter == fiftyMoveCounter && (pas::mul((*entry).depth, 2) >= 16)) {
                                 avoidNullMove = true;
                             }
@@ -86,8 +102,8 @@ bool probeHash(std::uint64_t key, std::int32_t& alpha, std::int32_t& beta, std::
                     }
                 }
                 else if (((boundType == petir_header::lowerBound))) {
-                    if (((*entry).score >= beta)) {
-                        score = (*entry).score;
+                    if ((entryScore >= beta)) {
+                        score = entryScore;
                         result = true;
                         return result;
                     }
@@ -99,7 +115,7 @@ bool probeHash(std::uint64_t key, std::int32_t& alpha, std::int32_t& beta, std::
     return result;
 }
 
-bool readHashEntry(std::uint64_t key, std::int32_t sideToMove, std::uint8_t fiftyMoveCounter, std::int32_t& score, std::int32_t& boundType, std::int32_t& depth) {
+bool readHashEntry(std::uint64_t key, std::int32_t sideToMove, std::uint8_t fiftyMoveCounter, std::int32_t& score, std::int32_t& boundType, std::int32_t& depth, std::int32_t ply) {
     if (sideToMove == petir_header::blackSide) {
         key = ~key;
     }
@@ -108,7 +124,7 @@ bool readHashEntry(std::uint64_t key, std::int32_t sideToMove, std::uint8_t fift
         const auto& entry = bucketEntries[slot];
         if (((entry.flags & petir_hashing_header::usedFlag) == 0) || (entry.key != key)) continue;
         if (!counterCompatible(entry, fiftyMoveCounter)) return false;
-        score = entry.score;
+        score = scoreFromHash(entry.score, ply);
         boundType = entry.boundType;
         depth = entry.depth * 2;
         return true;

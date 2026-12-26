@@ -20,9 +20,13 @@ add_executable(petir
     src/valid.cpp src/hashing_header.cpp src/hashing.cpp src/repetition.cpp
     src/next.cpp src/ueval.cpp src/kpk.cpp src/search_tools.cpp src/search_history.cpp src/search.cpp src/quiescence.cpp src/root.cpp src/uiterative.cpp
     src/customboard.cpp src/notation.cpp src/pv.cpp src/opening_book.cpp
-    src/etc.cpp src/undoredo.cpp src/engine.cpp src/time_manager.cpp src/main.cpp src/selftest.cpp src/datagen.cpp)
+    src/etc.cpp src/undoredo.cpp src/engine.cpp src/time_manager.cpp src/main.cpp src/selftest.cpp src/datagen.cpp
+    src/syzygy.cpp third_party/fathom/tbprobe.c)
 # Kept out of the unity batch so the engine sources compile exactly as before.
-set_source_files_properties(src/datagen.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+set_source_files_properties(src/datagen.cpp src/syzygy.cpp third_party/fathom/tbprobe.c PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+# Fathom (Syzygy endgame tables) is C that also compiles as C++.
+set_source_files_properties(third_party/fathom/tbprobe.c PROPERTIES LANGUAGE CXX)
+target_include_directories(petir PRIVATE third_party/fathom)
 target_link_libraries(petir PRIVATE Threads::Threads)
 set_target_properties(petir PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 32)
 if(PETIR_OUTPUT_NAME)

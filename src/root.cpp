@@ -292,12 +292,12 @@ std::int32_t searchRoot(std::int32_t searchDepth, std::int32_t sideToMove, std::
 // Root singularity test for time management: search every root move except
 // bestMove with a null window at bestScore - margin, at about half the
 // iteration depth, and stop at the first move that reaches it. Positions in
-// check and mate scores never count as singular.
+// check, mates and table wins never count as singular.
 bool rootMoveIsSingular(std::int32_t sideToMove, petir_header::tdata position, std::int32_t bestMove, std::int32_t bestScore, std::int32_t iterationDepth) {
     static constexpr std::int32_t marginCp = 50;
     static constexpr std::int32_t extensionCredit = 80;
     if (bestMove == petir_header::noMove) return false;
-    if (pas::abs(bestScore) >= petir_header::kingValue - 100) return false;
+    if (pas::abs(bestScore) >= petir_header::decisiveScore) return false;
     const bool inCheck = (sideToMove == petir_header::whiteSide) ? petir_tools::whiteInCheck(position) : petir_tools::blackInCheck(position);
     if (inCheck) return false;
     const std::int32_t singularBeta = bestScore - marginCp;

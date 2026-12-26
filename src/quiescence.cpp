@@ -2,6 +2,7 @@
 #include "petir.hpp"
 #include "order_stats.hpp"
 #include "search_history.hpp"
+#include "syzygy.hpp"
 namespace petir_search {
 namespace {
 // Called only when the side to move is not in check. Prove a legal move exists
@@ -109,6 +110,7 @@ std::int32_t quiescenceSearch(std::int32_t sideToMove, std::int32_t alpha, std::
 
     // Portability guards: stop safely and keep the original 64-ply arrays in bounds.
     if (petir::searchShouldStop()) return 0;
+    if (std::int32_t tableScore = 0; petir_syzygy::mayKnow(position) && petir_syzygy::probeScore(position, sideToMove, ply, tableScore)) return tableScore;
     if ((sideToMove == petir_header::whiteSide)) {
         inCheck = petir_tools::whiteInCheck(position);
     } else {

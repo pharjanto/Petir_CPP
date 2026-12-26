@@ -21,5 +21,6 @@ std::uint64_t perft(Position position,int sideToMove,int depth);
 void prepareSearch(int sideToMove,bool timed,int timeLimitTicks);
 int originalTimeBudget(int sideToMove); // Legacy formula retained for provenance tests.
 bool isConsistent(const Position& position);
-int selfTest();
+// With a directory of Syzygy tables, the table lookups are checked too.
+int selfTest(const std::string& tablesPath = "");
 }

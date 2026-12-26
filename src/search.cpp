@@ -6,6 +6,7 @@
 #include "hash_stats.hpp"
 #include "search_tools.hpp"
 #include "search_history.hpp"
+#include "syzygy.hpp"
 #include <cmath>
 namespace petir_search {
 pas::Array<std::int32_t, 0, 63> currentMove{};
@@ -130,6 +131,8 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
     frame.mateThreatExtended = false;
 
     if (position.fiftyMoveCounter >= 101) return petir_header::drawScore;
+    // The endgame tables know the result once few enough pieces are left.
+    if (std::int32_t tableScore = 0; petir_syzygy::mayKnow(position) && petir_syzygy::probeScore(position, sideToMove, ply, tableScore)) return tableScore;
 
     // ---- Hash table ----
     // A usable entry ends the search here, except at PV nodes. The probe also
@@ -143,7 +146,7 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
     if (excludedMove == petir_header::noMove) {
         PETIR_HASH_STAT(petir_hash_stats::Probe hashDiagnostic;)
         const bool hashHit = petir_hashing::probeHash(position.hashKey, alpha, beta, searchDepth, sideToMove, score, hashMove, avoidNullMove, position.fiftyMoveCounter
-            PETIR_HASH_STAT(, &hashDiagnostic));
+            PETIR_HASH_STAT(, &hashDiagnostic), ply);
         PETIR_HASH_STAT(petir_hash_stats::record(hashDiagnostic, searchDepth, alpha, beta, position.fiftyMoveCounter, nodeType, hashHit);)
         if (hashHit && (nodeType != pvNode)) return score;
     } else {
@@ -231,9 +234,9 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
             position.hashKey = savedHashKey;
             position.enPassantFile = savedEnPassantFile;
             if (petir::searchShouldStop()) return 0;
-            // A mate found after passing is not proven for this node, and its
-            // distance counts the null move, so a mate score only says beta.
-            if (score >= beta) return (score >= petir_header::kingValue - 100) ? beta : score;
+            // A mate or table win found after passing is not proven for this node,
+            // and its distance counts the null move, so it only says beta.
+            if (score >= beta) return (score >= petir_header::decisiveScore) ? beta : score;
             // Mated at ply + 2: the opponent mates at once after our null move.
             const bool mateThreat = (score == -petir_header::kingValue + ply + 2);
             if (mateThreat && (extensionCredit > 0)) {
@@ -275,14 +278,14 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
     const std::int32_t probCutBeta = beta + probCutMargin;
     const bool tryProbCut = (probCutMargin > 0) && (nodeType != pvNode) && isNullWindow && !inCheck
         && (remainingPlies >= probCutMinPlies) && (excludedMove == petir_header::noMove) && !mateThreatExtended
-        && (pas::abs(beta) < petir_header::kingValue - 100)
+        && (pas::abs(beta) < petir_header::decisiveScore)
         && (position.whiteNonPawnMaterial + position.blackNonPawnMaterial >= probCutMinMaterial);
     if (tryProbCut) {
         const std::int32_t probCutDepth = searchDepth - probCutReduction * petir_header::plyUnits;
         std::int32_t entryScore = 0;
         std::int32_t entryBound = 0;
         std::int32_t entryDepth = 0;
-        const bool entrySaysNo = petir_hashing::readHashEntry(savedHashKey, sideToMove, position.fiftyMoveCounter, entryScore, entryBound, entryDepth)
+        const bool entrySaysNo = petir_hashing::readHashEntry(savedHashKey, sideToMove, position.fiftyMoveCounter, entryScore, entryBound, entryDepth, ply)
             && (entryDepth >= probCutDepth) && (entryScore < probCutBeta);
         if (!entrySaysNo) {
             const std::int32_t corrected = correctedEval(sideToMove, position, nodeEval());
@@ -334,7 +337,7 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
                 position = savedPosition;
                 if (petir::searchShouldStop()) return 0;
                 if (score >= probCutBeta) {
-                    petir_hashing::storeHash(savedHashKey, sideToMove, probCutDepth + petir_header::plyUnits, capture, score, petir_header::lowerBound, position.fiftyMoveCounter);
+                    petir_hashing::storeHash(savedHashKey, sideToMove, probCutDepth + petir_header::plyUnits, capture, score, petir_header::lowerBound, position.fiftyMoveCounter, ply);
                     return score;
                 }
             }
@@ -356,10 +359,10 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
         std::int32_t entryScore = 0;
         std::int32_t entryBound = 0;
         std::int32_t entryDepth = 0;
-        const bool entryUsable = petir_hashing::readHashEntry(savedHashKey, sideToMove, position.fiftyMoveCounter, entryScore, entryBound, entryDepth)
+        const bool entryUsable = petir_hashing::readHashEntry(savedHashKey, sideToMove, position.fiftyMoveCounter, entryScore, entryBound, entryDepth, ply)
             && (entryBound != petir_header::upperBound)
             && (entryDepth >= searchDepth - singularEntryShortfall * petir_header::plyUnits)
-            && (pas::abs(entryScore) < petir_header::kingValue - 100);
+            && (pas::abs(entryScore) < petir_header::decisiveScore);
         if (entryUsable) {
             const std::int32_t singularBeta = entryScore - singularMarginPerPly * remainingPlies;
             const std::int32_t singularDepth = (searchDepth - petir_header::plyUnits) / 2;
@@ -436,8 +439,8 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
         if (remainingPlies > seeQuietMaxPlies) return false;
         if ((nodeType == pvNode) || (beta - alpha != 1)) return false;
         if ((legalMoveCount == 0) || mateThreatExtended) return false;
-        const bool hasNonMatedScore = (bestScore > -petir_header::kingValue + 100);
-        if (!hasNonMatedScore) return false;
+        const bool hasNonLostScore = (bestScore > -petir_header::decisiveScore);
+        if (!hasNonLostScore) return false;
         // Castling has no SEE.
         if (toSquare > 63) return false;
         const std::int32_t see = petir_usee::staticExchange(sideToMove, position, moveFromSquare(move), toSquare);
@@ -455,8 +458,8 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
         if ((seeCaptureMaxPlies == 0) || (remainingPlies > seeCaptureMaxPlies)) return false;
         if ((nodeType == pvNode) || (beta - alpha != 1)) return false;
         if ((legalMoveCount == 0) || mateThreatExtended) return false;
-        const bool hasNonMatedScore = (bestScore > -petir_header::kingValue + 100);
-        if (!hasNonMatedScore) return false;
+        const bool hasNonLostScore = (bestScore > -petir_header::decisiveScore);
+        if (!hasNonLostScore) return false;
         if ((toSquare > 63) || (position.board[toSquare] == 0)) return false;
         if (((move >> 14) & 7) != 0) return false;
         const std::int32_t see = petir_usee::staticExchange(sideToMove, position, moveFromSquare(move), toSquare);
@@ -474,7 +477,7 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
             futileNode = 0;
             const bool shallow = (remainingPlies >= 1) && (remainingPlies <= futilityMaxPlies);
             if (shallow && (nodeType != pvNode) && (beta - alpha == 1) && !mateThreatExtended
-                && (pas::abs(alpha) < petir_header::kingValue - 100)) {
+                && (pas::abs(alpha) < petir_header::decisiveScore)) {
                 const std::int32_t corrected = correctedEval(sideToMove, position, nodeEval());
                 futileNode = (corrected + futilityBase + futilityPerPly * remainingPlies <= alpha) ? 1 : 0;
             }
@@ -486,8 +489,8 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
     // with the same exceptions as late-move pruning below. Called after the
     // move is made.
     auto canPruneFutileMove = [&]() -> bool {
-        const bool hasNonMatedScore = (bestScore > -petir_header::kingValue + 100);
-        if ((legalMoveCount == 0) || !hasNonMatedScore) return false;
+        const bool hasNonLostScore = (bestScore > -petir_header::decisiveScore);
+        if ((legalMoveCount == 0) || !hasNonLostScore) return false;
         if (toSquare > 63) return false;
         if (petir_tools::nonPawnMaterial(savedPosition, sideToMove) < 3) return false;
         if (petir_tools::hasPawnOnSeventh(sideToMove, position)) return false;
@@ -507,8 +510,8 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
         if ((nodeType == pvNode) || (beta - alpha != 1)) return false;
         if (legalMoveCount < lateMovePruningCount(remainingPlies)) return false;
         if (mateThreatExtended || doNotReduce) return false;
-        const bool hasNonMatedScore = (bestScore > -petir_header::kingValue + 100);
-        if (!hasNonMatedScore) return false;
+        const bool hasNonLostScore = (bestScore > -petir_header::decisiveScore);
+        if (!hasNonLostScore) return false;
         // Castling (target square above 63) is never pruned.
         if (toSquare > 63) return false;
         if (petir_tools::nonPawnMaterial(savedPosition, sideToMove) < 3) return false;
@@ -944,7 +947,7 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
     // shows the corrected evaluation off in its own direction: a fail high
     // above it, a fail low below it.
     if ((excludedMove == petir_header::noMove) && !inCheck && !bestIsRepetitionDraw && (legalMoveCount > 0)
-        && (pas::abs(bestScore) < petir_header::kingValue - 100)) {
+        && (pas::abs(bestScore) < petir_header::decisiveScore)) {
         const std::int32_t bestTo = (bestMove == petir_header::noMove) ? -1 : moveToSquare(bestMove);
         const bool quietOrNoBest = (bestTo < 0) || ((bestTo != petir_header::enPassantTarget) && ((bestTo > 63) || (position.board[bestTo] == 0)));
         if (quietOrNoBest) {
@@ -970,11 +973,11 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
     // leaves out a move.
     if (!bestIsRepetitionDraw && (excludedMove == petir_header::noMove)) {
         if (bestScore <= alpha) {
-            petir_hashing::storeHash(savedHashKey, sideToMove, searchDepth, bestMove, bestScore, petir_header::upperBound, position.fiftyMoveCounter);
+            petir_hashing::storeHash(savedHashKey, sideToMove, searchDepth, bestMove, bestScore, petir_header::upperBound, position.fiftyMoveCounter, ply);
         } else if (bestScore >= beta) {
-            petir_hashing::storeHash(savedHashKey, sideToMove, searchDepth, bestMove, bestScore, petir_header::lowerBound, position.fiftyMoveCounter);
+            petir_hashing::storeHash(savedHashKey, sideToMove, searchDepth, bestMove, bestScore, petir_header::lowerBound, position.fiftyMoveCounter, ply);
         } else {
-            petir_hashing::storeHash(savedHashKey, sideToMove, searchDepth, bestMove, bestScore, petir_header::exactBound, position.fiftyMoveCounter);
+            petir_hashing::storeHash(savedHashKey, sideToMove, searchDepth, bestMove, bestScore, petir_header::exactBound, position.fiftyMoveCounter, ply);
             if (bestMove != petir_header::noMove) {
                 const std::int32_t bestToSquare = moveToSquare(bestMove);
                 // Castling counts as quiet; en passant and captures don't.

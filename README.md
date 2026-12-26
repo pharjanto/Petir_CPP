@@ -56,7 +56,8 @@ Every single change is being made one at a time, tested using CuteChess SPRT sta
 
 ### Protocols and options
 - UCI and xboard/WinBoard
-- Options: `Hash`, `Contempt`, `Move Overhead`, `MTDf`, `UCI_AnalyseMode`, `Clear Hash`
+- Options: `Hash`, `Contempt`, `Move Overhead`, `MTDf`, `UCI_AnalyseMode`, `SyzygyPath`, `Clear Hash`
+- `SyzygyPath`: folder with Syzygy endgame tables (off by default; `;` separates several folders on Windows). The `.rtbw` files give the result in the search, the `.rtbz` files choose the moves once the game itself is in the tables
 - Single-threaded
 - Windows builds: generic x64 and AVX2 (CPUs from about 2013 on: Intel Haswell or AMD Zen and newer)
 

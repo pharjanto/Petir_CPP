@@ -164,6 +164,10 @@ inline constexpr auto knightValue = 330;
 inline constexpr auto rookValue = 503;
 inline constexpr auto queenValue = 1036;
 inline constexpr auto kingValue = 20000;
+// A win known from the endgame tables, less the plies to reach it. Evaluations
+// stay far below decisiveScore; table wins and mates lie above it.
+inline constexpr std::int32_t tableWinScore = 15000;
+inline constexpr std::int32_t decisiveScore = tableWinScore - 300;
 inline pas::Array<std::uint16_t, pas::negate(6), 6> pieceValue = {petir_header::kingValue, petir_header::queenValue, petir_header::rookValue, petir_header::bishopValue, petir_header::knightValue, petir_header::pawnValue, 0, petir_header::pawnValue, petir_header::knightValue, petir_header::bishopValue, petir_header::rookValue, petir_header::queenValue, petir_header::kingValue};
 inline constexpr auto infinity = 20000;
 inline constexpr auto historySize = 65536;
@@ -926,16 +930,18 @@ void reverseTable();
 void coba();
 }
 namespace petir_hashing {
-void storeHash(std::uint64_t key, std::int32_t sideToMove, std::int32_t depth, std::int32_t move, std::int32_t score, std::int32_t boundType, std::uint8_t fiftyMoveCounter);
+void storeHash(std::uint64_t key, std::int32_t sideToMove, std::int32_t depth, std::int32_t move, std::int32_t score, std::int32_t boundType, std::uint8_t fiftyMoveCounter, std::int32_t ply = 0);
+// ply, here and below, is this node's distance from the root: table wins are
+// stored as the distance from the node instead.
 bool probeHash(std::uint64_t key, std::int32_t& alpha, std::int32_t& beta, std::int32_t depth, std::int32_t sideToMove, std::int32_t& score, std::int32_t& move, bool& avoidNullMove, std::uint8_t fiftyMoveCounter
 #ifdef PETIR_HASH_STATS
     , petir_hash_stats::Probe* diagnostic = nullptr
 #endif
-);
+    , std::int32_t ply = 0);
 // Reads this position's entry without deciding a cutoff: its score, bound type
 // and depth (in eighths of a ply). False when there is none, or its halfmove
 // counter makes it unusable here (the same rule as probeHash).
-bool readHashEntry(std::uint64_t key, std::int32_t sideToMove, std::uint8_t fiftyMoveCounter, std::int32_t& score, std::int32_t& boundType, std::int32_t& depth);
+bool readHashEntry(std::uint64_t key, std::int32_t sideToMove, std::uint8_t fiftyMoveCounter, std::int32_t& score, std::int32_t& boundType, std::int32_t& depth, std::int32_t ply = 0);
 // Cache hint only: starts loading the entry probeHash will read for this key.
 inline void prefetchHash(std::uint64_t key, std::int32_t sideToMove) {
     if (sideToMove == petir_header::blackSide) key = ~key;
