@@ -3,8 +3,8 @@
 // the number of pieces on the board, kings and pawns included: bucket = (pieces - 2) / 4
 // with 8 buckets (bullet's MaterialCount). petir256a: 1 bucket; petir256b: 8 buckets
 // (H0 against petir256a, -1 Elo); petir256c: 1 bucket, 120 superbatches, cosine LR.
-// Run as petir-train [netId [hiddenSize [trainData [winScale [inputs]]]]] (defaults petir256c,
-// 256, C:/nnue/train/train.data, 400, plain).
+// Run as petir-train [netId [hiddenSize [trainData [winScale [inputs [resultShare]]]]]] (defaults
+// petir256c, 256, C:/nnue/train/train.data, 400, plain, flat).
 //
 // inputs: plain      768 inputs, piece type x colour x square, as every net up to petir1024R553.
 //         mirrored   the same 768, but each side's view is flipped left to right when that
@@ -26,6 +26,9 @@
 // Positions flagged as capture-best by petir-convert --probe (extra[0] bit 0) use WDL 0:
 // their score is the best quiet move's value, and the game result belongs to the line
 // where the capture was played. Data without the flag trains exactly as before.
+// resultShare: flat      WDL for every position.
+//              byPieces  0.4 with 2-9 pieces, 0.25 with 10-13, WDL with 14 or more: with few
+//                        pieces the search scores promise more wins than the games bring.
 // Saved as quantised.bin in each checkpoint: l0w [768][256] i16 (x QA), l0b [256] i16 (x QA),
 // l1w [OUTPUT_BUCKETS][512] i16 (x QB, side-to-move half first), l1b [OUTPUT_BUCKETS] i16
 // (x QA*QB), padded to 64 bytes.
@@ -58,7 +61,7 @@ const DEFAULT_HIDDEN_SIZE: usize = 256;
 const SCALE: i32 = 400;
 const QA: i16 = 255;
 const QB: i16 = 64;
-const OUTPUT_BUCKETS: usize = 1;
+const OUTPUT_BUCKETS: usize = 8;
 
 const DEFAULT_NET_ID: &str = "petir256c";
 const TRAIN_DATA: &str = "C:/nnue/train/train.data";
@@ -92,12 +95,24 @@ fn blendFor(board: &ChessBoard, wdl: f32) -> f32 {
     if board.extra()[0] & CAPTURE_BEST_FLAG != 0 { 0.0 } else { wdl }
 }
 
+// Result share by number of pieces, kings and pawns included; the steps match the edges of
+// the 8 output buckets.
+fn blendByPieces(board: &ChessBoard, wdl: f32) -> f32 {
+    let share = match board.occ().count_ones() {
+        0..=9 => 0.4,
+        10..=13 => 0.25,
+        _ => wdl,
+    };
+    blendFor(board, share)
+}
+
 // Trains a net with one output layer; inputSets is the number of 768-input sets.
 fn trainSingleOutput<I>(
     inputs: I,
     inputSets: usize,
     hiddenSize: usize,
     outputToLogOdds: f32,
+    blend: fn(&ChessBoard, f32) -> f32,
     schedule: &TrainingSchedule<impl LrScheduler, impl WdlScheduler>,
     settings: &LocalSettings,
     dataLoader: &DirectSequentialDataLoader,
@@ -118,7 +133,7 @@ fn trainSingleOutput<I>(
         .dual_perspective()
         .optimiser(AdamW) // default AdamW clips weights to [-1.98, 1.98]
         .inputs(inputs)
-        .wdl_adjust_function(blendFor)
+        .wdl_adjust_function(blend)
         .save_format(&[
             firstLayer.round().quantise::<i16>(QA),
             SavedFormat::id("l0b").round().quantise::<i16>(QA),
@@ -149,7 +164,7 @@ fn trainSingleOutput<I>(
 }
 
 fn main() {
-    // petir-train [netId [hiddenSize [trainData [winScale [inputs]]]]], e.g. petir-train petir512a 512
+    // petir-train [netId [hiddenSize [trainData [winScale [inputs [resultShare]]]]]], e.g. petir-train petir512a 512
     let args: Vec<String> = std::env::args().collect();
     let netId = args.get(1).cloned().unwrap_or(DEFAULT_NET_ID.to_string());
     let hiddenSize: usize = args.get(2).map_or(DEFAULT_HIDDEN_SIZE, |value| value.parse().expect("hiddenSize"));
@@ -157,9 +172,15 @@ fn main() {
     let winScale: f32 = args.get(4).map_or(SCALE as f32, |value| value.parse().expect("winScale"));
     let inputsName = args.get(5).map_or("plain", |value| value.as_str());
     assert!(["plain", "mirrored", "mirrored4"].contains(&inputsName), "inputs must be plain, mirrored or mirrored4");
+    let resultShare = args.get(6).map_or("flat", |value| value.as_str());
+    let blend: fn(&ChessBoard, f32) -> f32 = match resultShare {
+        "flat" => blendFor,
+        "byPieces" => blendByPieces,
+        _ => panic!("resultShare must be flat or byPieces"),
+    };
     // At winScale == SCALE the graph is exactly the one used before winScale existed.
     let outputToLogOdds = SCALE as f32 / winScale;
-    println!("win scale {winScale} cp, output x {outputToLogOdds:.4} before the sigmoid; {inputsName} inputs");
+    println!("win scale {winScale} cp, output x {outputToLogOdds:.4} before the sigmoid; {inputsName} inputs; {OUTPUT_BUCKETS} output buckets; result share {resultShare}");
 
     let schedule = TrainingSchedule {
         net_id: netId,
@@ -183,17 +204,18 @@ fn main() {
     // bullet refuses MaterialCount with a single bucket, so that case is the plain model.
     if OUTPUT_BUCKETS == 1 {
         match inputsName {
-            "mirrored" => trainSingleOutput(ChessBucketsMirrored::default(), 1, hiddenSize, outputToLogOdds, &schedule, &settings, &dataLoader),
+            "mirrored" => trainSingleOutput(ChessBucketsMirrored::default(), 1, hiddenSize, outputToLogOdds, blend, &schedule, &settings, &dataLoader),
             "mirrored4" => trainSingleOutput(
                 ChessBucketsMirrored::new(KING_ZONES_4),
                 get_num_buckets(&KING_ZONES_4),
                 hiddenSize,
                 outputToLogOdds,
+                blend,
                 &schedule,
                 &settings,
                 &dataLoader,
             ),
-            _ => trainSingleOutput(Chess768, 1, hiddenSize, outputToLogOdds, &schedule, &settings, &dataLoader),
+            _ => trainSingleOutput(Chess768, 1, hiddenSize, outputToLogOdds, blend, &schedule, &settings, &dataLoader),
         }
     } else {
         assert!(inputsName == "plain", "output buckets are only set up for plain inputs");
@@ -201,7 +223,7 @@ fn main() {
             .dual_perspective()
             .optimiser(AdamW)
             .inputs(Chess768)
-            .wdl_adjust_function(blendFor)
+            .wdl_adjust_function(blend)
             .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
             .save_format(&[
                 SavedFormat::id("l0w").round().quantise::<i16>(QA),
@@ -221,5 +243,32 @@ fn main() {
                 if outputToLogOdds == 1.0 { output } else { output * outputToLogOdds }
             });
         trainer.run(&schedule, &settings, &dataLoader);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bullet_lib::game::outputs::OutputBuckets;
+
+    #[test]
+    fn resultShareFollowsPieceCount() {
+        for pieces in 2..=32usize {
+            // Kings on e1 and e8, the other pieces are white knights from a2 on.
+            let mut ranks = vec![vec!['1'; 8]; 8];
+            ranks[0][4] = 'k';
+            ranks[7][4] = 'K';
+            for n in 0..pieces - 2 {
+                ranks[6 - n / 8][n % 8] = 'N';
+            }
+            let placement = ranks.iter().map(|rank| rank.iter().collect::<String>()).collect::<Vec<_>>().join("/");
+            let mut board: ChessBoard = format!("{placement} w - - 0 1 | 0 | 0.5").parse().unwrap();
+            assert_eq!(board.occ().count_ones() as usize, pieces);
+            let expected = [0.4, 0.4, 0.25, 0.2, 0.2, 0.2, 0.2, 0.2][MaterialCount::<8>.bucket(&board) as usize];
+            assert_eq!(blendByPieces(&board, 0.2), expected, "{pieces} pieces");
+            assert_eq!(blendFor(&board, 0.2), 0.2);
+            board.extra[0] |= CAPTURE_BEST_FLAG;
+            assert_eq!(blendByPieces(&board, 0.2), 0.0);
+        }
     }
 }
