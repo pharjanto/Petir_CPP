@@ -8,7 +8,7 @@ namespace petir_header { struct tdata; }
 // NNUE evaluation, compiled only into PETIR_NNUE builds.
 //
 // Net: (768 -> H) x 2 -> 1, H = PETIR_NNUE_HIDDEN (256, 512 or 1024; default 1024,
-// the petir1024R553 net), with squared clipped ReLU and 1 to 8 output
+// the petir1024T553b8w net, 8 buckets), with squared clipped ReLU and 1 to 8 output
 // buckets picked by the number of pieces on the board, trained with bullet
 // (tools/nnue/train). Inputs are one per piece type, colour and
 // square, seen from each side: from White's view the board as it is, from
