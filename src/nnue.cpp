@@ -9,7 +9,18 @@
 #include <iterator>
 #include <memory>
 #include <vector>
+// Vector code for x86 (AVX2 or SSE2) or ARM NEON (Apple M1). PETIR_PORTABLE
+// asks for plain C++ instead, which other CPUs use, so it can be checked on
+// x64 as well. PETIR_NEON_MOCK (tests only, tools/neon_check) builds the NEON
+// code on x64 against plain C++ stand-ins for the intrinsics.
+#if defined(PETIR_PORTABLE)
+#elif defined(__ARM_NEON) || defined(PETIR_NEON_MOCK)
+#define PETIR_NNUE_NEON 1
+#include <arm_neon.h>
+#elif defined(__AVX2__) || defined(__SSE2__) || defined(_M_X64)
+#define PETIR_NNUE_X86 1
 #include <immintrin.h>
+#endif
 
 namespace petir_nnue {
 bool enabled = true;
@@ -74,7 +85,20 @@ int blackInput(int piece, int square) {
     return piece < 0 ? 64 * (-piece - 1) + (square ^ 56) : otherSideOffset + 64 * (piece - 1) + (square ^ 56);
 }
 
-#if defined(__AVX2__)
+// Output layer: sum of clip(x)^2 * weight over both accumulators, then the
+// quantisation is taken out (output below). The plain C++ code builds the sum
+// per chunk of 256 values; a chunk sum is below 256 * 255 * 255 * 127 < 2^31.
+constexpr int outputChunk = 256;
+static_assert(hiddenSize % outputChunk == 0);
+
+#if defined(PETIR_NNUE_X86) || defined(PETIR_NNUE_NEON)
+#if defined(PETIR_NNUE_NEON)
+using Vector = int16x8_t;
+inline Vector loadVector(const std::int16_t* values) { return vld1q_s16(values); }
+inline void storeVector(std::int16_t* values, Vector vector) { vst1q_s16(values, vector); }
+inline Vector add16(Vector left, Vector right) { return vaddq_s16(left, right); }
+inline Vector subtract16(Vector left, Vector right) { return vsubq_s16(left, right); }
+#elif defined(__AVX2__)
 using Vector = __m256i;
 inline Vector loadVector(const std::int16_t* values) { return _mm256_load_si256(reinterpret_cast<const Vector*>(values)); }
 inline void storeVector(std::int16_t* values, Vector vector) { _mm256_store_si256(reinterpret_cast<Vector*>(values), vector); }
@@ -121,13 +145,9 @@ void applyRows(const std::int16_t* base, std::int16_t* target, const int* remove
         for (int part = 0; part < blockVectors; ++part) storeVector(target + block + part * vectorValues, values[part]);
     }
 }
+#endif
 
-void clearAccumulators(Accumulators& accumulators) {
-    std::memcpy(accumulators.white, net.featureBias, sizeof(accumulators.white));
-    std::memcpy(accumulators.black, net.featureBias, sizeof(accumulators.black));
-    std::memset(accumulators.board, 0, sizeof(accumulators.board));
-}
-
+#if defined(PETIR_NNUE_X86)
 // Bit n set when square n holds different pieces on the two boards.
 std::uint64_t changedSquares(const std::int8_t* board, const std::int8_t* otherBoard) {
     std::uint64_t sameSquares = 0;
@@ -138,6 +158,129 @@ std::uint64_t changedSquares(const std::int8_t* board, const std::int8_t* otherB
         sameSquares |= std::uint64_t(equalBytes) << (16 * part);
     }
     return ~sameSquares;
+}
+
+// Number of occupied squares.
+int occupiedSquares(const std::int8_t* board) {
+    std::uint64_t emptySquares = 0;
+    for (int part = 0; part < 4; ++part) {
+        const __m128i squares = _mm_loadu_si128(reinterpret_cast<const __m128i*>(board + 16 * part));
+        const auto emptyBytes = static_cast<std::uint16_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(squares, _mm_setzero_si128())));
+        emptySquares |= std::uint64_t(emptyBytes) << (16 * part);
+    }
+    return 64 - std::popcount(emptySquares);
+}
+
+// Sum of clip(x)^2 * weight over one accumulator. A 32-bit lane collects
+// hiddenSize / lanes products below 255 * 255 * 127, so it cannot overflow
+// before the lanes are added into the 64-bit total.
+constexpr int outputLanes = sizeof(Vector) / sizeof(std::int32_t);
+static_assert(std::int64_t(hiddenSize / outputLanes) * qa * qa * 127 < (std::int64_t(1) << 31));
+static_assert(hiddenSize % (4 * vectorValues) == 0);
+std::int64_t outputHalf(const std::int16_t* accumulator, const std::int16_t* weights) {
+    // value * weight fits in 16 bits (loadNet checks |weight| <= 127); it is
+    // then multiplied by value once more.
+    auto addTo = [&](Vector sum, int index) {
+        const Vector value = clipped(loadVector(accumulator + index));
+        return add32(sum, multiplyAddPairs(multiply16(value, loadVector(weights + index)), value));
+    };
+    Vector sum0 = zeroVector(), sum1 = sum0, sum2 = sum0, sum3 = sum0;
+    for (int index = 0; index < hiddenSize; index += 4 * vectorValues) {
+        sum0 = addTo(sum0, index);
+        sum1 = addTo(sum1, index + vectorValues);
+        sum2 = addTo(sum2, index + 2 * vectorValues);
+        sum3 = addTo(sum3, index + 3 * vectorValues);
+    }
+    const Vector sum = add32(add32(sum0, sum1), add32(sum2, sum3));
+    alignas(32) std::int32_t lanes[outputLanes];
+    std::memcpy(lanes, &sum, sizeof(lanes));
+    std::int64_t total = 0;
+    for (const std::int32_t lane : lanes) total += lane;
+    return total;
+}
+#elif defined(PETIR_NNUE_NEON)
+// Sum of clip(x)^2 * weight over one accumulator. value * weight fits in 16
+// bits (loadNet checks |weight| <= 127); vmlal multiplies by value once more
+// into 32-bit lanes. A lane collects hiddenSize / 4 products below
+// 255 * 255 * 127, so it cannot overflow. Four separate sums, so the
+// multiply-adds do not wait for each other.
+static_assert(std::int64_t(hiddenSize / 4) * qa * qa * 127 < (std::int64_t(1) << 31));
+static_assert(hiddenSize % (4 * vectorValues) == 0);
+std::int64_t outputHalf(const std::int16_t* accumulator, const std::int16_t* weights) {
+    const int16x8_t low = vdupq_n_s16(0), high = vdupq_n_s16(static_cast<std::int16_t>(qa));
+    auto addTo = [&](int32x4_t sum, int index) {
+        const int16x8_t value = vminq_s16(vmaxq_s16(vld1q_s16(accumulator + index), low), high);
+        const int16x8_t product = vmulq_s16(value, vld1q_s16(weights + index));
+        return vmlal_high_s16(vmlal_s16(sum, vget_low_s16(product), vget_low_s16(value)), product, value);
+    };
+    int32x4_t sum0 = vdupq_n_s32(0), sum1 = sum0, sum2 = sum0, sum3 = sum0;
+    for (int index = 0; index < hiddenSize; index += 4 * vectorValues) {
+        sum0 = addTo(sum0, index);
+        sum1 = addTo(sum1, index + vectorValues);
+        sum2 = addTo(sum2, index + 2 * vectorValues);
+        sum3 = addTo(sum3, index + 3 * vectorValues);
+    }
+    return vaddlvq_s32(vaddq_s32(vaddq_s32(sum0, sum1), vaddq_s32(sum2, sum3)));
+}
+#else
+// Plain C++ with the same integer results; compilers turn these loops into
+// the CPU's own vector instructions. 16-bit sums wrap as the x86 ones do
+// (they never overflow: loadNet checks the weights).
+constexpr int blockValues = 64;
+static_assert(hiddenSize % blockValues == 0);
+
+// target = base - removed rows + added rows (target may be base).
+void applyRows(const std::int16_t* base, std::int16_t* target, const int* removed, int removedCount, const int* added, int addedCount) {
+    for (int block = 0; block < hiddenSize; block += blockValues) {
+        std::int16_t values[blockValues];
+        for (int lane = 0; lane < blockValues; ++lane) values[lane] = base[block + lane];
+        for (int index = 0; index < removedCount; ++index) {
+            const std::int16_t* row = net.featureWeights[removed[index]] + block;
+            for (int lane = 0; lane < blockValues; ++lane) values[lane] = static_cast<std::int16_t>(values[lane] - row[lane]);
+        }
+        for (int index = 0; index < addedCount; ++index) {
+            const std::int16_t* row = net.featureWeights[added[index]] + block;
+            for (int lane = 0; lane < blockValues; ++lane) values[lane] = static_cast<std::int16_t>(values[lane] + row[lane]);
+        }
+        for (int lane = 0; lane < blockValues; ++lane) target[block + lane] = values[lane];
+    }
+}
+
+// Sum of clip(x)^2 * weight over one accumulator; each chunk sum fits in 32 bits.
+std::int64_t outputHalf(const std::int16_t* accumulator, const std::int16_t* weights) {
+    std::int64_t total = 0;
+    for (int chunk = 0; chunk < hiddenSize; chunk += outputChunk) {
+        std::int32_t sum = 0;
+        for (int index = chunk; index < chunk + outputChunk; ++index) {
+            const std::int32_t value = std::clamp<std::int32_t>(accumulator[index], 0, static_cast<std::int32_t>(qa));
+            sum += value * weights[index] * value;
+        }
+        total += sum;
+    }
+    return total;
+}
+#endif
+
+#if !defined(PETIR_NNUE_X86)
+// Bit n set when square n holds different pieces on the two boards.
+std::uint64_t changedSquares(const std::int8_t* board, const std::int8_t* otherBoard) {
+    std::uint64_t changed = 0;
+    for (int square = 0; square < 64; ++square) changed |= std::uint64_t(board[square] != otherBoard[square]) << square;
+    return changed;
+}
+
+// Number of occupied squares.
+int occupiedSquares(const std::int8_t* board) {
+    int pieces = 0;
+    for (int square = 0; square < 64; ++square) pieces += board[square] != 0;
+    return pieces;
+}
+#endif
+
+void clearAccumulators(Accumulators& accumulators) {
+    std::memcpy(accumulators.white, net.featureBias, sizeof(accumulators.white));
+    std::memcpy(accumulators.black, net.featureBias, sizeof(accumulators.black));
+    std::memset(accumulators.board, 0, sizeof(accumulators.board));
 }
 
 // Sets target to the accumulators of board, starting from base (target may be
@@ -161,33 +304,10 @@ void updateFrom(const Accumulators& base, Accumulators& target, const std::int8_
     std::memcpy(target.board, board, sizeof(target.board));
 }
 
-// Output layer: sum of clip(x)^2 * weight over both accumulators, then the
-// quantisation is taken out. The 32-bit lanes are added into a 64-bit total
-// after every 256 values; until then a lane holds at most 64 products below
-// 255 * 255 * 127 (128-bit vectors; 32 with 256-bit ones), so no lane
-// overflows at any hidden size.
-constexpr int outputChunk = 256;
-static_assert(hiddenSize % outputChunk == 0);
-
 std::int32_t output(const std::int16_t* sideToMove, const std::int16_t* otherSide, int bucket) {
     const std::int16_t* outputWeights = net.outputWeights[bucket];
-    std::int64_t total = 0;
-    auto addHalf = [&total](const std::int16_t* accumulator, const std::int16_t* weights) {
-        for (int chunk = 0; chunk < hiddenSize; chunk += outputChunk) {
-            Vector sum = zeroVector();
-            for (int index = chunk; index < chunk + outputChunk; index += vectorValues) {
-                const Vector value = clipped(loadVector(accumulator + index));
-                // value * weight fits in 16 bits (loadNet checks |weight| <= 127);
-                // madd multiplies by value once more and adds pairs into 32 bits.
-                sum = add32(sum, multiplyAddPairs(multiply16(value, loadVector(weights + index)), value));
-            }
-            alignas(32) std::int32_t lanes[sizeof(Vector) / sizeof(std::int32_t)];
-            std::memcpy(lanes, &sum, sizeof(lanes));
-            for (const std::int32_t lane : lanes) total += lane;
-        }
-    };
-    addHalf(sideToMove, outputWeights);
-    addHalf(otherSide, outputWeights + hiddenSize);
+    std::int64_t total = outputHalf(sideToMove, outputWeights);
+    total += outputHalf(otherSide, outputWeights + hiddenSize);
     total /= qa;
     total += net.outputBias[bucket];
     total *= evalScale;
@@ -197,13 +317,7 @@ std::int32_t output(const std::int16_t* sideToMove, const std::int16_t* otherSid
 
 // The output bucket for the pieces on the board.
 int outputBucket(const std::int8_t* board) {
-    std::uint64_t emptySquares = 0;
-    for (int part = 0; part < 4; ++part) {
-        const __m128i squares = _mm_loadu_si128(reinterpret_cast<const __m128i*>(board + 16 * part));
-        const auto emptyBytes = static_cast<std::uint16_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(squares, _mm_setzero_si128())));
-        emptySquares |= std::uint64_t(emptyBytes) << (16 * part);
-    }
-    const int pieces = 64 - std::popcount(emptySquares);
+    const int pieces = occupiedSquares(board);
     return std::clamp((pieces - 2) / net.piecesPerBucket, 0, net.outputBuckets - 1);
 }
 

@@ -22,20 +22,27 @@ Stopping
   less than 50 GB free.
 
 Settings (top of start.bat)
-  WORKERS 11, NODES 45000 per move, TARGET 3,000,000,000 positions.
-  At 45,000 nodes the 11 workers should make roughly 3 million positions an
-  hour, so the target takes about 6 weeks (speed measured 2026-10-29 at
-  25,000 nodes: 4.6 to 5.7 million an hour).
+  WORKERS 11, SOFT 20000 and NODES 80000 per move, TARGET 3,000,000,000
+  positions. A search finishes the iteration it is in when it reaches SOFT
+  nodes and is cut off only at NODES. Label error against 400,000-node
+  searches (2026-12-24, 8,900 positions): SOFT 20000 / NODES 80000 matches a
+  plain 45,000-node limit on about 10% fewer nodes.
 
 Games
   8 or 9 random plies from the start position; openings scored beyond 400 cp
-  are rejected. Both sides search NODES nodes per move, hash 16 MB, cleared
-  at each new game. Games end by mate, stalemate, repetition, the 50-move
-  rule, insufficient material, or adjudication: a score of 1500 cp or more
-  for 8 plies is a win, a score within 10 cp for 16 plies after ply 80 is a
-  draw, 400 plies is a draw.
-  Saved: positions from ply 16 on, not in check, not a mate score, and only
-  when the best move is not a capture or promotion.
+  are rejected. Both sides use the same node limits, hash 16 MB, cleared at
+  each new game. Games end by mate, stalemate, repetition, the 50-move rule,
+  insufficient material, or adjudication:
+    win   a score of 900 cp or more in 4 saved positions (or mate scores)
+          in a row; or a bare king against a queen, a rook, bishop and
+          knight, or two bishops on both colours, scored 200 cp or more.
+          Not by score with rook and rook pawn against a bishop that does not
+          control the promotion corner: often a draw, so it is played out
+    draw  a score within 10 cp for 16 plies after ply 80, or 400 plies
+    king and pawn against king: the engine's built-in table
+  Saved: every searched position not in check, without a mate score, with a
+  halfmove clock below 80 (the engine fades its score from there on), and
+  only when the best move is not a capture or promotion.
 
 Record format, 32 bytes, little endian
   u64 occupancy      bit n = square n, a1 = 0, h8 = 63
@@ -54,3 +61,11 @@ Reading the data
       prints "FEN | score | result" for the first 20 records
   petir_datagen.exe --datagen-dump --file <chunk> --check
       checks every record and prints a summary
+  petir_datagen.exe --datagen-rescore --file <chunk> --out <new chunk>
+      --nodes 80000 --soft-nodes 20000
+      searches every record again with this exe's net and writes the new
+      scores; records that would not be saved today are dropped
+  petir_datagen.exe --datagen-selfcheck --games 20 --seed 1 --nodes 80000
+      --soft-nodes 20000 --hash 16
+      plays fixed games and prints a checksum: builds that print the same
+      checksum make the same data

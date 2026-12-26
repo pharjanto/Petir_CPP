@@ -6,6 +6,7 @@
 #include "hash_stats.hpp"
 #include "search_tools.hpp"
 #include "search_history.hpp"
+#include "syzygy.hpp"
 #include <cmath>
 namespace petir_search {
 pas::Array<std::int32_t, 0, 63> currentMove{};
@@ -130,6 +131,8 @@ std::int32_t mainSearch(std::int32_t searchDepth, std::int32_t sideToMove, std::
     frame.mateThreatExtended = false;
 
     if (position.fiftyMoveCounter >= 101) return petir_header::drawScore;
+    // Few pieces left: the endgame tables know the result.
+    if (std::int32_t tableScore = 0; petir_syzygy::searchProbes && petir_syzygy::probeScore(position, sideToMove, ply, tableScore)) return tableScore;
 
     // ---- Hash table ----
     // A usable entry ends the search here, except at PV nodes. The probe also

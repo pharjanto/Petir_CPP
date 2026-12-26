@@ -3,6 +3,7 @@
 namespace petir_uiterative {
 std::int32_t extendedTimeLimit{};
 std::int32_t completedMove{},completedDepth{},completedScore{};
+std::int64_t completedNodes{};
 std::string completedPv;
 // uiterative.pas:145
 std::int32_t iterativeDeepening(std::int32_t requestedDepth, std::int32_t sideToMove, std::int32_t rootNodeType, petir_header::tdata position) {
@@ -20,11 +21,12 @@ std::int32_t iterativeDeepening(std::int32_t requestedDepth, std::int32_t sideTo
     static constexpr std::int32_t stabilityFloorPercent = 50;
     requestedDepth=std::clamp(requestedDepth,1,49);
     currentDepth = 1;
-    completedMove=completedDepth=completedScore=0;completedPv.clear();
+    completedMove=completedDepth=completedScore=0;completedNodes=0;completedPv.clear();
     const auto interrupted=[] {return petir::searchShouldStop(true);};
     const auto recordCompletedIteration=[&](int depth,int score) {
         completedMove=petir_header::rootBestMove;completedDepth=depth;completedScore=score;
         const auto savedNodeCount=petir_header::nodeCount;
+        completedNodes=savedNodeCount;
         try {
             if(petir::searchLimits.restrictRootMoves) {
                 auto child=position;
@@ -76,7 +78,8 @@ std::int32_t iterativeDeepening(std::int32_t requestedDepth, std::int32_t sideTo
     }
     lastBestMove = petir_header::rootBestMove;
     stableIterations = 0;
-    while (currentDepth<requestedDepth && !interrupted() && petir::searchTime.canStartIteration(lastIterationMs)) {
+    const auto softNodesReached=[] {return petir::searchLimits.softNodes>=0 && petir_header::nodeCount>=petir::searchLimits.softNodes;};
+    while (currentDepth<requestedDepth && !interrupted() && !softNodesReached() && petir::searchTime.canStartIteration(lastIterationMs)) {
         (currentDepth = pas::increment(currentDepth, 1));
         petir_header::iterationDepth = currentDepth;
         petir_header::maxSearchPly = pas::round(pas::mul(currentDepth, 2));

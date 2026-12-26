@@ -12,7 +12,7 @@ namespace petir_usee {
 namespace {
 // Delphi's firstBit on a nonzero board: the lowest bit.
 inline std::int32_t lowestSetBit(std::uint64_t bits) {
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
     unsigned long bitIndex;
     _BitScanForward64(&bitIndex, bits);
     return static_cast<std::int32_t>(bitIndex);
@@ -24,7 +24,7 @@ inline std::int32_t lowestSetBit(std::uint64_t bits) {
 // Delphi's lastBit on a nonzero board: the lowest bit of the highest occupied
 // 16-bit word.
 inline std::int32_t legacyLastBit(std::uint64_t bits) {
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
     unsigned long highestBit, lowestBit;
     _BitScanReverse64(&highestBit, bits);
     const auto wordOffset = highestBit & ~15UL;

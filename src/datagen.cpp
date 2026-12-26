@@ -5,6 +5,8 @@
 // game in progress, and a restart carries on from the saved positions.
 #include "datagen.hpp"
 #include "engine.hpp"
+#include "kpk.hpp"
+#include "syzygy.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -13,18 +15,31 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
-#include <io.h>
 #include <iostream>
 #include <mutex>
-#include <process.h>
 #include <random>
-#include <share.h>
 #include <sstream>
 #include <sys/stat.h>
 #include <thread>
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#include <share.h>
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+// macOS and Linux: workers via posix_spawn, lock files via flock.
+#include <cerrno>
+#include <spawn.h>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+extern char** environ;
+#endif
 
 namespace petir_datagen {
 namespace {
@@ -51,8 +66,9 @@ constexpr int exitDone=0,exitPaused=10,exitDiskLow=11,exitLocked=12,exitBadArgum
 
 // Game rules for the data.
 constexpr int openingLimit=400;    // reject an opening when the first search is further off than this
-constexpr int firstSavedPly=16;    // skip the random plies and the first searched moves
-constexpr int winScore=1500,winPlies=8;
+constexpr int firstFadedClock=80;  // from this halfmove clock on the engine fades its score, which the net cannot see
+constexpr int winScore=900,winPositions=4;  // saved positions (or mate scores) in a row
+constexpr int bareKingScore=200;   // least score for a win against a bare king: the pieces are not about to be lost
 constexpr int drawStartPly=80,drawScore=10,drawPlies=16;
 constexpr int maxGamePlies=400;
 
@@ -60,9 +76,14 @@ struct Settings {
     fs::path dir;
     int workers=11,worker=0,hashMb=16;
     std::int64_t nodes=25000,target=3000000000,minFreeGb=50,count=20;
+    std::int64_t softNodes=-1;           // no new iteration from here on; --nodes stays the hard limit
     std::int64_t chunkPositions=1000000; // positions per finished chunk file
+    std::uint64_t seed=0;                // 0: a new random seed each start
+    std::int64_t games=10;               // --datagen-selfcheck
     bool check=false;
-    fs::path file;
+    fs::path file,out;
+    std::string syzygy;                  // folder with the endgame tables, empty = none
+    int tablePositions=8;                // positions a game saves once the tables cover it, then it ends
 };
 Settings parseSettings(int argc,char** argv) {
     Settings settings;
@@ -73,14 +94,20 @@ Settings parseSettings(int argc,char** argv) {
         const std::string value=argv[++index];
         if(key=="--dir")settings.dir=value;
         else if(key=="--file")settings.file=value;
+        else if(key=="--out")settings.out=value;
         else if(key=="--workers")settings.workers=std::clamp(std::stoi(value),1,64);
         else if(key=="--worker")settings.worker=std::stoi(value);
         else if(key=="--hash")settings.hashMb=std::clamp(std::stoi(value),1,1024);
         else if(key=="--nodes")settings.nodes=std::max<std::int64_t>(1,std::stoll(value));
+        else if(key=="--soft-nodes")settings.softNodes=std::max<std::int64_t>(-1,std::stoll(value));
         else if(key=="--target")settings.target=std::max<std::int64_t>(1,std::stoll(value));
         else if(key=="--min-free-gb")settings.minFreeGb=std::max<std::int64_t>(0,std::stoll(value));
         else if(key=="--count")settings.count=std::max<std::int64_t>(0,std::stoll(value));
         else if(key=="--chunk")settings.chunkPositions=std::max<std::int64_t>(1,std::stoll(value));
+        else if(key=="--seed")settings.seed=std::stoull(value);
+        else if(key=="--syzygy")settings.syzygy=value;
+        else if(key=="--table-positions")settings.tablePositions=std::max(0,std::stoi(value));
+        else if(key=="--games")settings.games=std::max<std::int64_t>(1,std::stoll(value));
         else throw std::invalid_argument("Unknown option "+key);
     }
     return settings;
@@ -92,7 +119,12 @@ std::string withCommas(std::int64_t value) {
     return text;
 }
 std::string localTime(std::time_t time,const char* format) {
-    std::tm parts{};localtime_s(&parts,&time);
+    std::tm parts{};
+#ifdef _WIN32
+    localtime_s(&parts,&time);
+#else
+    localtime_r(&time,&parts);
+#endif
     char text[64];std::strftime(text,sizeof(text),format,&parts);return text;
 }
 std::string workerName(int worker) {char text[8];std::snprintf(text,sizeof(text),"w%02d",worker);return text;}
@@ -208,18 +240,70 @@ std::int64_t freeGb(const fs::path& dir) {
 // Held open without sharing for the life of the process: a second copy of the
 // same worker (or launcher) cannot open it and exits.
 bool takeLock(const fs::path& path) {
+#ifdef _WIN32
     int handle=-1;
     return _sopen_s(&handle,path.string().c_str(),_O_CREAT|_O_RDWR,_SH_DENYRW,_S_IREAD|_S_IWRITE)==0;
+#else
+    // Not passed on to the workers (O_CLOEXEC); the lock ends with the process.
+    const int handle=open(path.string().c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0644);
+    if(handle<0)return false;
+    if(flock(handle,LOCK_EX|LOCK_NB)!=0) {close(handle);return false;}
+    return true;
+#endif
 }
 bool pauseRequested(const fs::path& dir) {std::error_code error;return fs::exists(dir/"pause.flag",error);}
 
 // A click in the console window (QuickEdit) blocks the launcher's next print
 // until Esc, which also stops status.txt; switch QuickEdit off.
 void disableQuickEdit() {
+#ifdef _WIN32
     const HANDLE input=GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode=0;
     if(input!=INVALID_HANDLE_VALUE && GetConsoleMode(input,&mode))
         SetConsoleMode(input,(mode&~DWORD(ENABLE_QUICK_EDIT_MODE))|ENABLE_EXTENDED_FLAGS);
+#endif
+}
+
+// Runs executable with arguments (arguments[0] is the program name) and
+// returns its exit code; a crash or a failed start gives some other value.
+int runProcess(const fs::path& executable,const std::vector<std::string>& arguments) {
+#ifdef _WIN32
+    // _spawnv joins the arguments into one command line: quote those with spaces.
+    std::vector<std::string> quotedArguments;
+    for(const auto& argument:arguments)
+        quotedArguments.push_back(argument.find(' ')==std::string::npos?argument:"\""+argument+"\"");
+    std::vector<const char*> pointers;
+    for(const auto& argument:quotedArguments)pointers.push_back(argument.c_str());
+    pointers.push_back(nullptr);
+    return static_cast<int>(_spawnv(_P_WAIT,executable.string().c_str(),pointers.data()));
+#else
+    std::vector<char*> pointers;
+    for(const auto& argument:arguments)pointers.push_back(const_cast<char*>(argument.c_str()));
+    pointers.push_back(nullptr);
+    pid_t child=0;
+    if(posix_spawn(&child,executable.string().c_str(),nullptr,nullptr,pointers.data(),environ)!=0)return -1;
+    int status=0;
+    while(waitpid(child,&status,0)<0)if(errno!=EINTR)return -1;
+    if(WIFEXITED(status))return WEXITSTATUS(status);
+    return 128+(WIFSIGNALED(status)?WTERMSIG(status):0);
+#endif
+}
+
+// This program's own file, to start the workers from.
+fs::path executablePath(const char* argv0) {
+#if defined(_WIN32)
+    auto executable=fs::absolute(argv0);
+    if(!executable.has_extension())executable+=".exe";
+    return executable;
+#elif defined(__APPLE__)
+    char path[4096];std::uint32_t size=sizeof(path);
+    if(_NSGetExecutablePath(path,&size)==0)return fs::weakly_canonical(path);
+    return fs::absolute(argv0);
+#else
+    std::error_code error;
+    const auto self=fs::read_symlink("/proc/self/exe",error);
+    return error?fs::absolute(argv0):self;
+#endif
 }
 
 class Worker {
@@ -230,6 +314,10 @@ class Worker {
     int chunk=0;
     std::int64_t partPositions=0;
     std::vector<Record> records;
+    // For --datagen-selfcheck: searches, their nodes, the nodes of iterations
+    // that were cut off, and the completed depths.
+    std::int64_t searches=0,searchedNodes=0,unfinishedNodes=0,depthCounts[64]={};
+    std::int64_t tableGames=0,tableRecords=0; // games that reach the endgame tables, positions saved there
 
     // An en passant square changes repetition identity only when capture is legal.
     static std::uint64_t repetitionKey(petir::Position position,int sideToMove) {
@@ -255,19 +343,78 @@ class Worker {
         }
         return childPieces==pieces && childPawns==pawns;
     }
+    // The side (1 White, 2 Black) with enough pieces to mate a bare king, 0 for
+    // neither. At these node counts many such endings run into the 50-move
+    // rule, so they are not played out.
+    static int matesBareKing(const petir::Position& position) {
+        int kings[2]={},heavy[2]={},knights[2]={},others[2]={},bishops[2][2]={};
+        for(int square=0;square<64;++square) {
+            const int piece=position.board[square];
+            if(!piece)continue;
+            const int side=piece>0?0:1;
+            switch(std::abs(piece)) {
+                case 2:++knights[side];break;
+                case 3:++bishops[side][(square/8+square%8)%2];break;
+                case 4:case 5:++heavy[side];break;
+                case 6:++kings[side];break;
+                default:++others[side];
+            }
+        }
+        const auto bishopCount=[&](int side) {return bishops[side][0]+bishops[side][1];};
+        for(int side=0;side<2;++side) {
+            const int weak=1-side;
+            if(heavy[weak]||knights[weak]||others[weak]||bishopCount(weak))continue;
+            if(heavy[side] || (bishops[side][0]&&bishops[side][1]) || (knights[side]&&bishopCount(side)))return side+1;
+        }
+        return 0;
+    }
+    // Rook and rook pawn against a bishop that does not control the pawn's
+    // promotion corner: often a dead draw that the engine scores as won, so
+    // the win rule leaves it to be played out.
+    static bool isRookPawnFortress(const petir::Position& position) {
+        int rooks[2]={},pawns[2]={},bishops[2]={},pawnSquare=0,bishopSquare=0;
+        for(int square=0;square<64;++square) {
+            const int piece=position.board[square];
+            if(!piece)continue;
+            const int side=piece>0?0:1;
+            switch(std::abs(piece)) {
+                case 1:++pawns[side];pawnSquare=square;break;
+                case 3:++bishops[side];bishopSquare=square;break;
+                case 4:++rooks[side];break;
+                case 6:break;
+                default:return false;
+            }
+        }
+        const int strong=pawns[0]?0:1,weak=1-strong;
+        if(pawns[strong]!=1 || rooks[strong]!=1 || bishops[strong] || pawns[weak] || rooks[weak] || bishops[weak]!=1)return false;
+        const int file=pawnSquare%8;
+        if(file!=0 && file!=7)return false;
+        const int cornerRank=strong==0?7:0;
+        return (cornerRank+file)%2!=(bishopSquare/8+bishopSquare%8)%2;
+    }
     int searchMove(const petir::Position& position,int sideToMove,const std::vector<int>& legal,int& score) {
         petir::prepareSearch(sideToMove,false,INT32_MAX);
-        petir::searchLimits.nodes=settings.nodes;
+        petir::searchLimits.nodes=settings.nodes;petir::searchLimits.softNodes=settings.softNodes;
         petir::searchTime.start(petir::TimeBudget{},petir::TimeManager::nowMs());
+        // Inside the tables' range the search works alone, so its scores still
+        // tell which won position is closer to the goal.
+        petir_syzygy::searchProbes=petir_syzygy::maxPieces>0 && !petir_syzygy::covers(position);
         int bestMove=0;
         try {(void)petir_uiterative::iterativeDeepening(49,sideToMove,maxNode,position);bestMove=rootBestMove;}
         catch(const std::exception&) {bestMove=petir_uiterative::completedMove;}
         if(std::find(legal.begin(),legal.end(),bestMove)==legal.end())bestMove=petir_uiterative::completedMove;
         if(std::find(legal.begin(),legal.end(),bestMove)==legal.end())bestMove=legal.front();
+        if(petir_uiterative::completedDepth>0) {
+            ++searches;searchedNodes+=nodeCount;unfinishedNodes+=nodeCount-petir_uiterative::completedNodes;
+            ++depthCounts[std::min(petir_uiterative::completedDepth,63)];
+        }
         score=petir_uiterative::completedDepth>0?petir_uiterative::completedScore:petir_ueval::evaluate(position,sideToMove,-20500,20500);
         return bestMove;
     }
     // Plays one game into records; false when the opening was rejected.
+    // With endgame tables, the game is decided at the first position they
+    // cover. It saves up to tablePositions more positions, each with its own
+    // exact result (a draw also gets score 0), and ends.
     bool playGame() {
         records.clear();
         petir::newGame();
@@ -286,6 +433,8 @@ class Worker {
             play(legal[random()%legal.size()],repetitionKey(position,sideToMove));
         }
         int result=1,winStreak=0,drawStreak=0;
+        int decided=-1,tableSaved=0;                 // result at the first covered position, positions saved from there on
+        constexpr std::uint8_t resultPending=255;    // takes the game's result at the end
         for(;;) {
             const auto legal=petir::legalMoves(position,sideToMove);
             const bool checked=inCheck(position,sideToMove);
@@ -293,19 +442,39 @@ class Worker {
             const auto key=repetitionKey(position,sideToMove);
             const auto repeats=std::count(earlier.begin(),earlier.end(),std::make_pair(key,sideToMove));
             if(repeats>=2 || petir::insufficientMaterial(position) || position.fiftyMoveCounter>=100 || ply>=maxGamePlies) {result=1;break;}
+            // King and pawn against king: the engine's own table knows the result.
+            if(int tableScore=0;petir_kpk::probe(position,sideToMove,tableScore)) {
+                result=tableScore==0?1:(tableScore>0)==(sideToMove==1)?2:0;break;
+            }
+            int exact=-1;
+            if(petir_syzygy::maxPieces>0 && petir_syzygy::covers(position)) {
+                int outcome=0;
+                if(!petir_syzygy::probe(position,sideToMove,outcome))throw std::runtime_error("Endgame table lookup failed: "+recordFen(makeRecord(position,sideToMove,ply,0)));
+                exact=1+(sideToMove==1?outcome:-outcome);
+                if(decided<0) {decided=exact;++tableGames;}
+                if(tableSaved>=settings.tablePositions)break;
+            }
             int score=0;const int move=searchMove(position,sideToMove,legal,score);
             const int whiteScore=sideToMove==1?score:-score;
             if(ply==randomPlies && std::abs(whiteScore)>openingLimit)return false;
             const bool mateScore=std::abs(score)>=kingValue-100;
-            if(ply>=firstSavedPly && !checked && !mateScore && isQuietMove(position,sideToMove,move))
-                records.push_back(makeRecord(position,sideToMove,ply,whiteScore));
-            winStreak=whiteScore>=winScore?std::max(winStreak,0)+1:whiteScore<=-winScore?std::min(winStreak,0)-1:0;
-            if(std::abs(winStreak)>=winPlies) {result=winStreak>0?2:0;break;}
+            const bool saved=!checked && !mateScore && position.fiftyMoveCounter<firstFadedClock && isQuietMove(position,sideToMove,move);
+            if(saved) {
+                records.push_back(makeRecord(position,sideToMove,ply,exact==1?0:whiteScore));
+                records.back().result=exact<0?resultPending:static_cast<std::uint8_t>(exact);
+                if(exact>=0) {++tableSaved;++tableRecords;}
+            }
+            if(const int winner=matesBareKing(position);winner && (winner==1?whiteScore:-whiteScore)>=bareKingScore) {result=winner==1?2:0;break;}
+            // Scores in the middle of an exchange or a check do not count.
+            if(saved || mateScore)winStreak=whiteScore>=winScore?std::max(winStreak,0)+1:whiteScore<=-winScore?std::min(winStreak,0)-1:0;
+            if(!mateScore && isRookPawnFortress(position))winStreak=0;
+            if(std::abs(winStreak)>=winPositions) {result=winStreak>0?2:0;break;}
             drawStreak=ply>=drawStartPly && std::abs(score)<=drawScore?drawStreak+1:0;
             if(drawStreak>=drawPlies) {result=1;break;}
             play(move,key);
         }
-        for(auto& record:records)record.result=static_cast<std::uint8_t>(result);
+        if(decided>=0)result=decided;
+        for(auto& record:records)if(record.result==resultPending)record.result=static_cast<std::uint8_t>(result);
         return true;
     }
     void openPart() {
@@ -326,8 +495,90 @@ class Worker {
         partPositions+=static_cast<std::int64_t>(records.size());
         if(partPositions>=settings.chunkPositions) {closePart(true);++chunk;openPart();}
     }
+    // The hash table, and the random generator for the openings: --seed, or
+    // a new seed each start.
+    void prepare() {
+        if(std::string error;!settings.syzygy.empty() && !petir_syzygy::open(settings.syzygy,error))throw std::runtime_error(error);
+        int entries=1;
+        while(std::int64_t(entries)*2*static_cast<std::int64_t>(sizeof(petir_hashing_header::thashrecord))<=std::int64_t(settings.hashMb)*1048576)entries*=2;
+        petir_hashing_header::hashTable.resize(static_cast<std::size_t>(entries));
+        hashTableSize=entries;
+        if(settings.seed) {random.seed(settings.seed);return;}
+        std::random_device device;
+        random.seed((std::uint64_t(device())<<32)^device()^(std::uint64_t(settings.worker)<<48)^static_cast<std::uint64_t>(petir::TimeManager::nowMs()));
+    }
 public:
     explicit Worker(Settings value):settings(std::move(value)) {}
+    // Plays --games games from --seed (default 1) as a worker would and prints
+    // a checksum of their records: builds that print the same first line make
+    // the same data. The second line is the speed of one worker, the third
+    // where the nodes went. --file keeps the records.
+    int selfCheck() {
+        if(!settings.seed)settings.seed=1;
+        prepare();
+        std::uint64_t checksum=UINT64_C(0xcbf29ce484222325);  // FNV-1a over the record bytes
+        std::int64_t positions=0,played=0,rejected=0;
+        std::ofstream output;
+        if(!settings.file.empty())output.open(settings.file,std::ios::binary|std::ios::trunc);
+        const auto startMs=petir::TimeManager::nowMs();
+        while(played<settings.games) {
+            if(!playGame()) {++rejected;continue;}
+            ++played;
+            for(const auto& record:records) {
+                const auto* bytes=reinterpret_cast<const unsigned char*>(&record);
+                for(std::size_t index=0;index<sizeof(Record);++index) {checksum^=bytes[index];checksum*=UINT64_C(0x100000001b3);}
+            }
+            positions+=static_cast<std::int64_t>(records.size());
+            if(output.is_open())output.write(reinterpret_cast<const char*>(records.data()),static_cast<std::streamsize>(records.size()*sizeof(Record)));
+        }
+        const double seconds=std::max<std::int64_t>(1,petir::TimeManager::nowMs()-startMs)/1000.0;
+        std::cout<<"selfcheck seed "<<settings.seed<<", nodes "<<settings.nodes<<", hash "<<settings.hashMb<<" MB: games "<<played
+            <<" (openings rejected "<<rejected<<"), positions "<<positions<<", checksum "
+            <<std::hex<<std::setw(16)<<std::setfill('0')<<checksum<<std::dec<<std::setfill(' ')<<'\n';
+        std::cout<<"time "<<std::fixed<<std::setprecision(1)<<seconds<<" s, one worker makes about "
+            <<withCommas(static_cast<std::int64_t>(double(positions)*3600/seconds))<<" positions per hour"<<std::endl;
+        std::cout<<"searches "<<searches<<", nodes "<<searchedNodes<<", in unfinished iterations "<<unfinishedNodes<<", depths";
+        for(int depth=0;depth<64;++depth)if(depthCounts[depth])std::cout<<' '<<depth<<':'<<depthCounts[depth];
+        std::cout<<std::endl;
+        if(petir_syzygy::maxPieces>0)std::cout<<"endgame tables: "<<tableGames<<" games reach them and save "<<tableRecords<<" positions there"<<std::endl;
+        return 0;
+    }
+    // Searches every record of --file again, game by game in file order so the
+    // hash carries over as in a real game, and writes the records with the new
+    // scores to --out. The results stay. A record is dropped when it would not
+    // be saved today: a mate score, or a capture or promotion now best.
+    int rescore() {
+        if(settings.file.empty() || settings.out.empty())return exitBadArguments;
+        std::ifstream input(settings.file,std::ios::binary);
+        if(!input)throw std::runtime_error("Cannot open "+settings.file.string());
+        std::ofstream output(settings.out,std::ios::binary|std::ios::trunc);
+        prepare();
+        Record record{};
+        int lastPly=INT32_MAX,lastPieces=0;
+        std::int64_t read=0,written=0;
+        const auto startMs=petir::TimeManager::nowMs();
+        while(input.read(reinterpret_cast<char*>(&record),sizeof(record))) {
+            ++read;
+            const int ply=2*(record.fullMoveNumber-1)+record.sideToMove,pieces=std::popcount(record.occupancy);
+            if(ply<=lastPly || pieces>lastPieces)petir::newGame();
+            lastPly=ply;lastPieces=pieces;
+            int sideToMove=1;
+            const auto position=petir::fromFen(recordFen(record),sideToMove);
+            gamePlyCount=ply;
+            petir_repetition::addRepetition(position.hashKey,sideToMove-1);
+            const auto legal=petir::legalMoves(position,sideToMove);
+            if(legal.empty())continue;
+            int score=0;const int move=searchMove(position,sideToMove,legal,score);
+            if(std::abs(score)>=kingValue-100 || !isQuietMove(position,sideToMove,move))continue;
+            record.score=static_cast<std::int16_t>(std::clamp(sideToMove==1?score:-score,-32000,32000));
+            output.write(reinterpret_cast<const char*>(&record),sizeof(record));++written;
+        }
+        output.close();
+        if(!output)throw std::runtime_error("Write failed: "+settings.out.string());
+        std::cout<<"rescored "<<read<<" records, kept "<<written<<", nodes "<<searchedNodes<<", seconds "
+            <<(petir::TimeManager::nowMs()-startMs)/1000.0<<std::endl;
+        return 0;
+    }
     int run() {
         if(settings.dir.empty() || settings.worker<1 || settings.worker>settings.workers)return exitBadArguments;
         fs::create_directories(settings.dir);
@@ -353,12 +604,7 @@ public:
             if(!parts.empty())fs::rename(parts.back().second,settings.dir/chunkName(settings.worker,chunk,"bin"));
             return exitDone;
         }
-        int entries=1;
-        while(std::int64_t(entries)*2*static_cast<std::int64_t>(sizeof(petir_hashing_header::thashrecord))<=std::int64_t(settings.hashMb)*1048576)entries*=2;
-        petir_hashing_header::hashTable.resize(static_cast<std::size_t>(entries));
-        hashTableSize=entries;
-        std::random_device device;
-        random.seed((std::uint64_t(device())<<32)^device()^(std::uint64_t(settings.worker)<<48)^static_cast<std::uint64_t>(petir::TimeManager::nowMs()));
+        prepare();
         openPart();
         for(std::int64_t games=0;saved<share;++games) {
             if(pauseRequested(settings.dir)) {closePart(false);return exitPaused;}
@@ -386,17 +632,15 @@ class Launcher {
         std::cout<<line<<std::endl;
         std::ofstream(settings.dir/"datagen.log",std::ios::app)<<line<<'\n';
     }
-    static std::string quoted(const std::string& text) {return text.find(' ')==std::string::npos?text:"\""+text+"\"";}
+    std::string nodeLimits() const {return settings.softNodes>=0?withCommas(settings.softNodes)+" (soft) to "+withCommas(settings.nodes):withCommas(settings.nodes);}
     void runWorker(int worker) {
-        std::vector<std::string> arguments={quoted(executable.string()),"--datagen-worker","--dir",quoted(settings.dir.string()),
-            "--workers",std::to_string(settings.workers),"--worker",std::to_string(worker),"--nodes",std::to_string(settings.nodes),
+        std::vector<std::string> arguments={executable.string(),"--datagen-worker","--dir",settings.dir.string(),
+            "--workers",std::to_string(settings.workers),"--worker",std::to_string(worker),"--nodes",std::to_string(settings.nodes),"--soft-nodes",std::to_string(settings.softNodes),
             "--target",std::to_string(settings.target),"--chunk",std::to_string(settings.chunkPositions),"--hash",std::to_string(settings.hashMb),"--min-free-gb",std::to_string(settings.minFreeGb)};
-        std::vector<const char*> pointers;
-        for(const auto& argument:arguments)pointers.push_back(argument.c_str());
-        pointers.push_back(nullptr);
+        if(!settings.syzygy.empty())arguments.insert(arguments.end(),{"--syzygy",settings.syzygy,"--table-positions",std::to_string(settings.tablePositions)});
         std::vector<std::int64_t> recentCrashMs;
         for(;;) {
-            const auto code=_spawnv(_P_WAIT,executable.string().c_str(),pointers.data());
+            const auto code=runProcess(executable,arguments);
             if(code==exitDone)break;
             if(code==exitPaused) {++pausedWorkers;break;}
             if(code==exitDiskLow) {++diskLowWorkers;log(workerName(worker)+" stopped: less than "+std::to_string(settings.minFreeGb)+" GB free");break;}
@@ -435,7 +679,8 @@ class Launcher {
                 }
             }
         }
-        text<<"settings: "<<settings.workers<<" workers, "<<withCommas(settings.nodes)<<" nodes per move, hash "<<settings.hashMb<<" MB\n";
+        text<<"settings: "<<settings.workers<<" workers, "<<nodeLimits()<<" nodes per move, hash "<<settings.hashMb<<" MB\n";
+        if(petir_syzygy::maxPieces>0)text<<"endgame tables: "<<settings.syzygy<<", "<<settings.tablePositions<<" positions per game\n";
         text<<"data: "<<settings.dir.string()<<", "<<std::setprecision(2)<<double(progress.bytes)/1e9<<" GB; free on drive "<<freeGb(settings.dir)<<" GB\n";
         text<<"worker restarts after a crash: "<<crashes<<'\n';
         std::ofstream(settings.dir/"status.txt",std::ios::trunc)<<text.str();
@@ -447,7 +692,9 @@ public:
         disableQuickEdit();
         fs::create_directories(settings.dir);
         if(!takeLock(settings.dir/"launcher.lock")) {std::cout<<"Data generation is already running for "<<settings.dir.string()<<std::endl;return exitLocked;}
-        log("start: "+std::to_string(settings.workers)+" workers, "+withCommas(settings.nodes)+" nodes per move, target "+withCommas(settings.target));
+        if(std::string error;!settings.syzygy.empty() && !petir_syzygy::open(settings.syzygy,error)) {log("not started: "+error);return exitBadArguments;}
+        if(petir_syzygy::maxPieces>0)log("endgame tables in "+settings.syzygy+": a game ends "+std::to_string(settings.tablePositions)+" saved positions after it reaches "+std::to_string(petir_syzygy::maxPieces)+" pieces");
+        log("start: "+std::to_string(settings.workers)+" workers, "+nodeLimits()+" nodes per move, target "+withCommas(settings.target));
         std::vector<std::pair<std::int64_t,std::int64_t>> samples;
         samples.emplace_back(petir::TimeManager::nowMs(),scanProgress(settings.dir,settings.workers).total);
         running=settings.workers;
@@ -507,15 +754,15 @@ int dump(const Settings& settings) {
 bool isDatagenCommand(int argc,char** argv) {
     if(argc<2)return false;
     const std::string command=argv[1];
-    return command=="--datagen" || command=="--datagen-worker" || command=="--datagen-dump";
+    return command=="--datagen" || command=="--datagen-worker" || command=="--datagen-dump" || command=="--datagen-selfcheck" || command=="--datagen-rescore";
 }
 int run(int argc,char** argv) {
     const std::string command=argv[1];
     auto settings=parseSettings(argc,argv);
     if(command=="--datagen-worker")return Worker(settings).run();
     if(command=="--datagen-dump")return dump(settings);
-    auto executable=fs::absolute(argv[0]);
-    if(!executable.has_extension())executable+=".exe";
-    return Launcher(settings,executable).run();
+    if(command=="--datagen-selfcheck")return Worker(settings).selfCheck();
+    if(command=="--datagen-rescore")return Worker(settings).rescore();
+    return Launcher(settings,executablePath(argv[0])).run();
 }
 }

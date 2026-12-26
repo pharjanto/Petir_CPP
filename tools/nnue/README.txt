@@ -10,6 +10,13 @@ Petir NNUE training pipeline
    shuffled) and check.data. The check set is whole data files listed in
    holdout.txt; that list is reused on every rerun, so check losses of
    different nets stay comparable.
+   Several folders: repeat --data. They may hold files with the same names and
+   are only read; holdout.txt then lists full paths. More options:
+     --unique-games       keep one copy of every game, over all folders
+     --fix-bare-king      drawn games with mating material against a bare king
+                          and a score of 200 or more count as won
+     --max-clock 79       leave out positions with a fifty-move clock above 79
+     --max-positions N    train on exactly N positions, from whole games
 
 3. Train (Rust + CUDA, tools/nnue/train): needs the bullet trainer cloned to
    C:\nnue\bullet (path dependency in Cargo.toml) and the CUDA toolkit.

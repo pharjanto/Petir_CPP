@@ -26,10 +26,10 @@ constexpr std::int32_t nnueScoreLimit = 9000;
 #include <algorithm>
 #include <bit>
 #include <cstring>
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
 #include <intrin.h>
 #endif
-#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
+#if (defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)) && !defined(PETIR_PORTABLE)
 #include <emmintrin.h>
 #define PETIR_EVAL_SSE2 1
 #endif
@@ -710,7 +710,7 @@ int rookPawnScale(const petir_header::tdata& position, int sideToMove) {
 namespace {
 // These helpers are only used in loops that have already checked bits != 0.
 int popLowestBit(std::uint64_t& bits) {
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
     unsigned long square;
     _BitScanForward64(&square, bits);
 #else
@@ -721,7 +721,7 @@ int popLowestBit(std::uint64_t& bits) {
 }
 
 int popHighestBit(std::uint64_t& bits) {
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
     unsigned long square;
     _BitScanReverse64(&square, bits);
 #else
@@ -731,7 +731,7 @@ int popHighestBit(std::uint64_t& bits) {
     return static_cast<int>(square);
 }
 
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
 // Whether the CPU has the POPCNT instruction.
 const bool hasNativePopcount = [] {
     int cpuInfo[4];
@@ -742,7 +742,7 @@ const bool hasNativePopcount = [] {
 
 template<bool NativePopcount>
 std::uint8_t countBits(std::uint64_t bits) {
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
     if constexpr (NativePopcount) {
         return static_cast<std::uint8_t>(__popcnt64(bits));
     } else {
@@ -2493,7 +2493,7 @@ std::int32_t evaluate(const petir_header::tdata& position, std::int32_t sideToMo
         return opponentPerspective ? -score : score;
     }
 #endif
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
     // Select once per evaluation instead of dispatching at every bit count.
     if (hasNativePopcount) {
         return evaluateImpl<true>(position, sideToMove, alpha, beta, opponentPerspective);

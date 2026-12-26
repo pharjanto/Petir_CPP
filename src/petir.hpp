@@ -6,7 +6,7 @@
 #ifdef PETIR_HASH_STATS
 namespace petir_hash_stats { struct Probe; }
 #endif
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(PETIR_PORTABLE)
 #include <intrin.h>
 #include <xmmintrin.h>
 #include <new>
@@ -397,7 +397,7 @@ inline std::int32_t kingSquare(std::uint64_t kingBoard) {
 #ifdef PETIR_CHECK_BOUNDS
     if (!kingBoard || (kingBoard & (kingBoard - 1))) throw std::out_of_range("King bitboard does not hold exactly one king");
 #endif
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
     unsigned long square;
     _BitScanForward64(&square, kingBoard);
     return static_cast<std::int32_t>(square);
@@ -771,6 +771,7 @@ extern bool newPvFound;
 }
 namespace petir_uiterative {
 extern std::int32_t completedMove,completedDepth,completedScore;
+extern std::int64_t completedNodes; // nodeCount when the last completed iteration ended
 extern std::string completedPv;
 inline pas::Array<std::int32_t, 2, 12> timeReductionPercent = {1, 5, 15, 20, 20, 25, 30, 30, 30, 30, 30};
 extern std::int32_t extendedTimeLimit;
@@ -940,7 +941,7 @@ bool readHashEntry(std::uint64_t key, std::int32_t sideToMove, std::uint8_t fift
 inline void prefetchHash(std::uint64_t key, std::int32_t sideToMove) {
     if (sideToMove == petir_header::blackSide) key = ~key;
     const auto* entry = petir_hashing_header::bucket(key);
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(PETIR_PORTABLE)
     _mm_prefetch(reinterpret_cast<const char*>(entry), _MM_HINT_T0);
 #elif defined(__GNUC__)
     __builtin_prefetch(entry);

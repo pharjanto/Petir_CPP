@@ -1,6 +1,6 @@
 // Faithful translation of bitboard_mask.pas; Delphi source is in original/.
 #include "petir.hpp"
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
 #include <intrin.h>
 #endif
 namespace petir_bitboard_mask {
@@ -43,7 +43,7 @@ pas::Array<std::uint64_t, 0, 63> bishopRaysDownMask{};
 std::int32_t firstBit(const std::uint16_t* bitboard) {
     std::uint64_t bits;
     std::memcpy(&bits, bitboard, sizeof(bits));
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
     // BSF is available on every x64 CPU; avoid the STL's per-call ISA dispatch.
     unsigned long bitIndex;
     return _BitScanForward64(&bitIndex, bits) ? static_cast<int>(bitIndex) : 0;
@@ -59,7 +59,7 @@ std::int32_t lastBit(const std::uint16_t* bitboard) {
     std::memcpy(&bits,bitboard,sizeof(bits));
     if(!bits)return -1;
     // Delphi selects the least bit in the highest occupied 16-bit word.
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
     unsigned long highestBit, lowestBit;
     _BitScanReverse64(&highestBit, bits);
     const auto wordOffset = highestBit & ~15UL;

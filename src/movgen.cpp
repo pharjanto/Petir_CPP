@@ -1,6 +1,6 @@
 // Faithful translation of movgen.pas; Delphi source is in original/.
 #include "petir.hpp"
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
 #include <intrin.h>
 #endif
 #if defined(_MSC_VER)
@@ -31,7 +31,7 @@ public:
     explicit operator bool() const {return remainingBits!=0;}
     int pop() {
         // The surrounding loop guarantees a nonempty bitboard.
-#if defined(_MSC_VER) && defined(_M_X64)
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(PETIR_PORTABLE)
         unsigned long square;
         _BitScanForward64(&square,remainingBits);
 #else
